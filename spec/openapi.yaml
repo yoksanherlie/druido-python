@@ -1,0 +1,1180 @@
+openapi: 3.1.0
+info:
+  title: Druido API
+  version: 1.0.0
+  summary: One API for code-execution sandboxes, routed across providers.
+  description: |
+    Druido creates sandboxes on one of several providers (Docker, E2B,
+    Daytona, ...) and proxies every later call to the provider that created
+    the sandbox (sticky routing).
+
+    Conventions:
+    - All JSON field names are snake_case.
+    - Timestamps are RFC 3339 strings in UTC.
+    - Every error response uses the `Error` envelope.
+    - A command that exits non-zero is a successful exec (HTTP 200 with a
+      non-zero `exit_code`), not an error.
+    - Unknown JSON fields in request bodies are ignored (forward
+      compatibility: a newer client works against an older server).
+    - Every response carries an `X-Request-Id` header. A client may send its
+      own (at most 128 characters) to correlate logs; otherwise the server
+      generates one (`req_...`). It appears in the server's request log line.
+    - Sandbox lifecycle: `running` -> `ended` (deleted, or its lifetime
+      elapsed). A sandbox the provider reports as existing but not running
+      is `stopped`: exec, file and set-timeout calls on it return 409
+      `conflict` (Druido does not restart it), and it still ends at its
+      expiry. Every call on an ended sandbox returns 404
+      `sandbox_not_found`, whether Druido already knew it had ended or the
+      provider just reported it gone. A background sweeper ends sandboxes
+      whose lifetime elapsed without another call, so their cost is
+      recorded.
+    - Lost sandboxes: when a call finds that the provider lost a sandbox
+      Druido believed was running, the sandbox ends with `end_reason`
+      `lost` and the call is recorded as a provider failure
+      (`provider_error`, code `sandbox_lost`) in the stats. The client
+      still gets 404 `sandbox_not_found`. A sandbox is lost when the
+      provider reports it gone, or stopped for good (a 409 is checked
+      with a status call: a paused sandbox, one between states, or any
+      other conflict is not a loss and keeps its 409), more than 30 s
+      before its `expires_at` as of when the failure was observed, and
+      Druido had neither ended it nor started deleting it (a DELETE is
+      recorded before the provider is asked to destroy the sandbox, so
+      calls racing a DELETE end it `deleted`, not `lost`). A stopped
+      sandbox is destroyed. A loss is counted once, by the call that ends
+      the sandbox; other calls that found the same loss are `user_error`.
+      Calls on a sandbox that had already ended, or found gone around its
+      expiry (including a long exec that outlives it), are the caller's
+      (`user_error`). Limitation: Druido cannot tell a sandbox stopped by
+      its own workload (e.g. `kill 1`) from one the provider stopped;
+      both count as lost.
+    - Router overhead (`router_overhead_ms`, `router_overhead_mean_ms`) is
+      one measure for every operation: Druido-side time of the request up
+      to the start of the provider call, i.e. elapsed time since the
+      request arrived minus time spent receiving the request body (e.g. a
+      file upload) and minus earlier provider calls of the same request
+      (failed create attempts). It covers auth, store lookups, validation
+      and routing.
+    - Durations from clients are bounded: `timeout_s` and `timeout_ms` at
+      the server's maximum sandbox lifetime (`DRUIDO_MAX_TIMEOUT_S`,
+      default 86400 s), `window_s` at one year.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development server (listens on loopback by default)
+security:
+  - bearerAuth: []
+tags:
+  - name: sandboxes
+  - name: exec
+  - name: files
+  - name: providers
+  - name: stats
+  - name: health
+
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      operationId: healthz
+      summary: Liveness check
+      security: []
+      responses:
+        "200":
+          description: Server is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+
+  /v1/sandboxes:
+    post:
+      tags: [sandboxes]
+      operationId: createSandbox
+      summary: Create a sandbox
+      description: |
+        Asks the router for an ordered list of candidate providers and tries
+        them in order until one creates the sandbox (failover happens only
+        here). Every attempt is recorded in the routing decision returned in
+        `routing`. Failover happens on `provider_error` and `timeout`
+        failures, and on `template_unavailable` (that provider cannot serve
+        the template; another may). Any other `user_error` from a provider
+        stops the attempt chain.
+
+        `template` is a template alias or a raw provider template; see
+        `CreateSandboxRequest.template`. Candidates are limited to the
+        providers that can serve it.
+
+        `network.egress: none` limits the candidates to providers that can
+        enforce it (`capabilities.egress_none`); when no allowed provider
+        can, the create fails with 400 `unsupported`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSandboxRequest"
+      responses:
+        "201":
+          description: Sandbox created and ready for exec.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateSandboxResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/NoCandidates" }
+        "504": { $ref: "#/components/responses/Timeout" }
+        "500": { $ref: "#/components/responses/Internal" }
+    get:
+      tags: [sandboxes]
+      operationId: listSandboxes
+      summary: List the caller's sandboxes
+      description: Newest first. Reads Druido's records only; no provider calls.
+      parameters:
+        - name: state
+          in: query
+          schema: { $ref: "#/components/schemas/SandboxState" }
+        - name: provider
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+      responses:
+        "200":
+          description: Sandboxes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sandboxes]
+                properties:
+                  sandboxes:
+                    type: array
+                    items: { $ref: "#/components/schemas/Sandbox" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/sandboxes/{id}:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    get:
+      tags: [sandboxes]
+      operationId: getSandbox
+      summary: Get a sandbox
+      description: |
+        For a sandbox that has not ended, this asks the provider for its
+        status first: if the provider no longer knows it (or reports it
+        ended) the sandbox is marked `ended` (reason `expired` once its
+        lifetime has elapsed, or `lost` if it vanished early without a
+        delete); if the provider reports it stopped, the state becomes
+        `stopped`. A failed status call is ignored and the stored record
+        is returned.
+      responses:
+        "200":
+          description: The sandbox.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sandbox" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [sandboxes]
+      operationId: deleteSandbox
+      summary: Destroy a sandbox
+      description: |
+        Destroys the sandbox at its provider and marks it `ended` (reason
+        `deleted`), finalising its estimated cost. Idempotent: deleting an
+        ended sandbox, or one the provider no longer knows, returns 204.
+      responses:
+        "204":
+          description: Destroyed.
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+
+  /v1/sandboxes/{id}/timeout:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    post:
+      tags: [sandboxes]
+      operationId: setSandboxTimeout
+      summary: Reset the sandbox lifetime
+      description: The sandbox will end `timeout_s` seconds from now (may shorten or extend).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [timeout_s]
+              properties:
+                timeout_s:
+                  type: integer
+                  minimum: 1
+                  description: At most the server's maximum lifetime (DRUIDO_MAX_TIMEOUT_S, default 86400).
+      responses:
+        "200":
+          description: Updated sandbox.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sandbox" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+
+  /v1/sandboxes/{id}/exec:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    post:
+      tags: [exec]
+      operationId: execCommand
+      summary: Run a command
+      description: |
+        Runs `cmd` in the sandbox with the requested `shell`: `sh -c cmd`
+        (default), `bash -l -c cmd` (a login bash, what E2B's SDKs run), or
+        `auto` (bash where the image has it, sh otherwise; the TypeScript
+        SDK's default). Docker's default image (python:3.12-slim), E2B
+        templates and Daytona's default snapshot have both shells; on an
+        image without bash (alpine, busybox) a `bash` command exits 127 with
+        a message on stderr.
+
+        With `Accept: application/json` (default) the call blocks and returns
+        the collected output. Each of stdout and stderr is capped at
+        `DRUIDO_MAX_EXEC_OUTPUT_BYTES` (default 8 MiB): output beyond it is
+        dropped and `stdout_truncated` / `stderr_truncated` is `true` (the
+        command still runs to completion). Use the event stream for larger
+        output; it is not capped.
+
+        With `Accept: text/event-stream` the response is a Server-Sent Events
+        stream. Errors detected before the command starts (bad request,
+        unknown sandbox) are still returned as normal JSON error responses.
+        Once the stream has started (HTTP 200), it carries, in order:
+        zero or more `stdout` / `stderr` events, then exactly one terminal
+        event, either `exit` or `error`, after which the server closes the
+        stream. Each event's `data` is one line of JSON:
+
+        ```
+        event: stdout
+        data: {"data":"hello\n"}
+
+        event: stderr
+        data: {"data":"warning\n"}
+
+        event: exit
+        data: {"exit_code":0,"duration_ms":12}
+        ```
+
+        or, on failure (e.g. the command ran past its `timeout_ms`):
+
+        ```
+        event: error
+        data: {"error":{"code":"command_timeout","message":"...","class":"user_error"}}
+        ```
+
+        Output chunks are arbitrary byte ranges of the stream (not
+        necessarily whole lines). Invalid UTF-8 is replaced with U+FFFD. The
+        server sends an SSE comment (`: keepalive`) every 15 seconds while
+        the command is silent. Each event and keepalive must be accepted by
+        the client within 30 seconds; a client that stops reading is
+        disconnected and the command is stopped.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExecRequest" }
+      responses:
+        "200":
+          description: Command ran to completion (any exit code), or the stream started.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExecResult" }
+            text/event-stream:
+              schema:
+                type: string
+                description: SSE stream of ExecOutputEvent, ExecExitEvent and ExecErrorEvent payloads.
+              x-sse-events:
+                stdout: { $ref: "#/components/schemas/ExecOutputEvent" }
+                stderr: { $ref: "#/components/schemas/ExecOutputEvent" }
+                exit: { $ref: "#/components/schemas/ExecExitEvent" }
+                error: { $ref: "#/components/schemas/ExecErrorEvent" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+
+  /v1/sandboxes/{id}/files:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+      - name: path
+        in: query
+        required: true
+        description: |
+          File path in the sandbox. Absolute paths are used as is; relative
+          paths resolve against the sandbox's default working directory
+          (provider-specific, usually the user's home).
+        schema: { type: string, minLength: 1 }
+      - $ref: "#/components/parameters/OpLabel"
+    get:
+      tags: [files]
+      operationId: readFile
+      summary: Read a file
+      description: |
+        Files larger than `DRUIDO_MAX_FILE_BYTES` (default 64 MiB) are
+        refused with 400 `invalid_argument`; providers stop reading at the
+        limit.
+      responses:
+        "200":
+          description: Raw file contents.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: |
+            The sandbox does not exist (`sandbox_not_found`) or the file does
+            not exist (`not_found`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+    put:
+      tags: [files]
+      operationId: writeFile
+      summary: Write a file
+      description: |
+        Creates or truncates the file with the request body, creating missing
+        parent directories. The body limit is configured server-side
+        (`DRUIDO_MAX_FILE_BYTES`, default 64 MiB).
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "204":
+          description: Written.
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+
+  /v1/providers:
+    get:
+      tags: [providers]
+      operationId: listProviders
+      summary: Configured providers with health and rolling stats
+      description: |
+        Rolling stats cover the caller's own API key over the window (the
+        router itself ranks providers on every key's operations). Also
+        reports each provider's health check (cached for about 30 seconds,
+        so polling this endpoint does not spend the provider's rate limit),
+        the router's breaker state for it (`routing`, global), and the
+        telemetry recorder's counters (`telemetry`; a non-zero `dropped`
+        means operations were lost because the recorder's queue was full or
+        Postgres was unavailable).
+      parameters:
+        - name: window_s
+          in: query
+          description: Rolling window in seconds.
+          schema: { type: integer, minimum: 1, maximum: 31622400, default: 3600 }
+      responses:
+        "200":
+          description: Providers in priority order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [window_s, providers]
+                properties:
+                  window_s: { type: integer }
+                  providers:
+                    type: array
+                    items: { $ref: "#/components/schemas/ProviderInfo" }
+                  telemetry: { $ref: "#/components/schemas/TelemetryCounters" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/stats:
+    get:
+      tags: [stats]
+      operationId: getStats
+      summary: Analytics over the caller's operations
+      description: |
+        Four analyses over the caller's API key's data in [since, until):
+        latency and failure rate per op, cost per successful exec, cold vs
+        warm latency, and outcomes per routing strategy. Percentiles use
+        linear interpolation (Postgres `percentile_cont`); latency summaries
+        cover successful operations only. Failure rates exclude
+        `user_error` failures from both numerator and denominator; commands
+        killed at their own `timeout_ms` are `command_timeout` user errors,
+        counted separately in `command_timeouts`.
+      parameters:
+        - name: since
+          in: query
+          description: Start of the window (inclusive). Default 24 hours ago.
+          schema: { type: string, format: date-time }
+        - name: until
+          in: query
+          description: End of the window (exclusive). Default now.
+          schema: { type: string, format: date-time }
+        - name: group_by
+          in: query
+          description: |
+            Comma-separated dimensions: `provider`, `region`,
+            `workload_type`, `label` (the client's operation label; cost
+            groups, which are per sandbox, always have an empty label).
+            Default `provider,region,workload_type`. An empty value
+            (`group_by=`) means a single overall group.
+          schema: { type: string, example: "provider,workload_type,label" }
+      responses:
+        "200":
+          description: Stats report.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatsReport" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: "API key: `Authorization: Bearer drd_...`. Keys are stored hashed."
+
+  parameters:
+    OpLabel:
+      name: label
+      in: query
+      required: false
+      description: |
+        Optional label for this call, stored on its operation so stats can
+        group by it (`group_by=label`), e.g. the step of a workload.
+      schema: { $ref: "#/components/schemas/OpLabel" }
+    SandboxID:
+      name: id
+      in: path
+      required: true
+      description: Druido sandbox ID.
+      schema: { type: string, pattern: "^sbx_[a-z2-7]+$", example: sbx_k3j5xq2m7a4bdzr6t5ycwn3e1u }
+
+  responses:
+    BadRequest:
+      description: Invalid input (`invalid_argument`) or unsupported option (`unsupported`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing, unknown or revoked API key (`unauthorized`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Unknown sandbox, a sandbox owned by another key, or a sandbox that has ended (`sandbox_not_found`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: The sandbox exists but is not running, e.g. stopped by its provider (`conflict`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    TooLarge:
+      description: Request body exceeds the server limit (`invalid_argument`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ProviderError:
+      description: The provider failed (`provider_error`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NoCandidates:
+      description: No provider can serve the request (`no_candidates`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Timeout:
+      description: |
+        A Druido or provider deadline elapsed (`timeout`, class `timeout`),
+        or the command ran past its own `timeout_ms` (`command_timeout`,
+        class `user_error`: the client's choice, not a provider failure).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Internal:
+      description: Druido internal failure (`internal`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    ErrorClass:
+      type: string
+      enum: [provider_error, timeout, router_error, user_error]
+      description: |
+        `provider_error`: the provider failed. `timeout`: a Druido or
+        provider deadline elapsed. `router_error`: Druido could not serve
+        the request. `user_error`: the caller's input, state or choice
+        (including `command_timeout` and `template_unavailable`); never
+        counts against a provider.
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, class]
+          properties:
+            code:
+              type: string
+              description: Stable machine-readable reason.
+              enum:
+                - not_found
+                - sandbox_not_found
+                - invalid_argument
+                - unauthorized
+                - conflict
+                - unsupported
+                - timeout
+                - command_timeout
+                - template_unavailable
+                - provider_error
+                - no_candidates
+                - internal
+                - canceled
+            message:
+              type: string
+            class:
+              $ref: "#/components/schemas/ErrorClass"
+      example:
+        error:
+          code: sandbox_not_found
+          message: sandbox sbx_abc not found
+          class: user_error
+
+    Strategy:
+      type: string
+      enum: [priority, cheapest, fastest, reliable]
+      description: |
+        `priority`: configured provider order (default). `cheapest`: lowest
+        price for the size each provider would actually give the sandbox
+        (see `Sizing`; E2B templates and Daytona snapshots fix their own
+        size). `fastest`: lowest rolling p50
+        warm create latency (creates that paid a cold start, such as an
+        image pull, are excluded). `reliable`: highest rolling create
+        success rate. In every strategy, providers whose recent creates are
+        failing are demoted behind the healthy ones.
+
+    SandboxState:
+      type: string
+      enum: [running, stopped, ended]
+      description: |
+        `running`: usable. `stopped`: exists at the provider but is not
+        running; calls return 409 `conflict`. `ended`: terminal; calls
+        return 404 `sandbox_not_found`.
+
+    RoutingOptions:
+      type: object
+      properties:
+        strategy:
+          $ref: "#/components/schemas/Strategy"
+        providers:
+          type: array
+          description: Allow-list of provider names. Empty or absent means all configured providers.
+          items: { type: string }
+        region:
+          type: string
+          description: Preferred region. Absent means any.
+        size_fit:
+          $ref: "#/components/schemas/SizeFit"
+
+    SizeFit:
+      type: string
+      enum: [demote, strict, off]
+      description: |
+        What to do with candidates whose effective size is below the
+        request on a dimension the client sent (`cpu` or `memory_mb`;
+        server defaults are never a constraint). `demote`: try them after
+        every fitting candidate. `strict`: never use them (503
+        `no_candidates` if none fits). `off`: rank them like the others.
+        They are flagged (`sizing.fits` false) in every mode. Absent means
+        the server default (`DRUIDO_ROUTER_SIZE_FIT`, default `demote`).
+
+    Size:
+      type: object
+      required: [cpu, memory_mb]
+      properties:
+        cpu: { type: integer, description: vCPUs. }
+        memory_mb: { type: integer, description: Memory in MB. }
+
+    SizeSource:
+      type: string
+      enum: [request, provider, config, assumed]
+      description: |
+        Where an effective size comes from. `request`: the provider applies
+        the request (possibly rounded, e.g. Daytona's whole GiB).
+        `provider`: reported or learned from the provider (its create
+        response, template or snapshot APIs). `config`: the operator's
+        table (`DRUIDO_E2B_TEMPLATE_RESOURCES`, `DAYTONA_DEFAULT_RESOURCES`)
+        or a documented default. `assumed`: unknown, the request was
+        assumed (the cost may be wrong).
+
+    Sizing:
+      type: object
+      description: |
+        The size the sandbox asked for and the size it got. Absent on
+        sandboxes created before sizing was recorded.
+      required: [effective, source, fits]
+      properties:
+        requested:
+          type: object
+          description: |
+            What the client sent; a dimension is present only when the
+            client set it (an absent one took the server default, which is
+            not a size constraint).
+          properties:
+            cpu: { type: integer }
+            memory_mb: { type: integer }
+        effective: { $ref: "#/components/schemas/Size" }
+        source: { $ref: "#/components/schemas/SizeSource" }
+        fits:
+          type: boolean
+          description: |
+            `effective` is at least `requested` on every requested
+            dimension. False means the provider gave less than asked (e.g.
+            an E2B template with less memory). An `assumed` size fits.
+
+    CandidateSizing:
+      type: object
+      description: The size the sandbox would get on this candidate (the request is on the sandbox).
+      required: [effective, source, fits]
+      properties:
+        effective: { $ref: "#/components/schemas/Size" }
+        source: { $ref: "#/components/schemas/SizeSource" }
+        fits: { type: boolean }
+
+    OpLabel:
+      type: string
+      pattern: "^[A-Za-z0-9_.:/@+-]{1,128}$"
+      description: Operation label, groupable in `GET /v1/stats` (`group_by=label`).
+
+    CreateSandboxRequest:
+      type: object
+      properties:
+        template:
+          type: string
+          maxLength: 512
+          description: |
+            A template alias from the operator's template aliases
+            (`DRUIDO_TEMPLATES`, e.g. `base`), which maps to a template per
+            provider and limits the candidates to those providers; or a raw
+            provider template or image, passed unchanged to the providers
+            that accept raw templates (Docker: only images matching
+            `DRUIDO_DOCKER_ALLOWED_IMAGES`, default official Docker Hub
+            images). No whitespace or control characters. Absent means each
+            provider's default (Docker: python:3.12-slim). A provider that
+            cannot serve it answers `template_unavailable` and the create
+            fails over.
+        cpu:
+          type: integer
+          minimum: 1
+          description: |
+            vCPUs. Server default applies when absent (DRUIDO_DEFAULT_CPU,
+            default 1). Only a value the client sends is a size constraint
+            for routing (see `RoutingOptions.size_fit`).
+        memory_mb:
+          type: integer
+          minimum: 128
+          description: |
+            Memory in MB. Server default applies when absent
+            (DRUIDO_DEFAULT_MEMORY_MB, default 512). Only a value the client
+            sends is a size constraint for routing.
+        timeout_s:
+          type: integer
+          minimum: 1
+          description: |
+            Sandbox lifetime in seconds. Server default applies when absent
+            (DRUIDO_DEFAULT_TIMEOUT_S, default 300); at most
+            DRUIDO_MAX_TIMEOUT_S (default 86400).
+        env:
+          type: object
+          additionalProperties: { type: string }
+          description: Environment variables for every command.
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+          description: Free-form labels, returned with the sandbox.
+        workload_type:
+          type: string
+          description: Label used to group stats. Default `default`.
+          pattern: "^[a-z0-9_.-]{1,64}$"
+        routing:
+          $ref: "#/components/schemas/RoutingOptions"
+        network:
+          $ref: "#/components/schemas/NetworkOptions"
+
+    NetworkOptions:
+      type: object
+      additionalProperties: false
+      description: |
+        Outbound network policy. Decoded strictly: an unknown key is a 400
+        `invalid_argument` (never silently ignored), and the reserved
+        `allow_hosts` is a 400 `unsupported` (not implemented yet).
+      properties:
+        egress:
+          $ref: "#/components/schemas/Egress"
+
+    Egress:
+      type: string
+      enum: [allow, none]
+      default: allow
+      description: |
+        `allow` (the default): public internet and DNS; never the
+        provider's host, private, link-local or metadata addresses where the
+        provider can enforce that (`capabilities.host_isolated`). `none`: no
+        outbound traffic at all (exec and files still work); only providers
+        with `capabilities.egress_none` are candidates, and when none of the
+        allowed providers has it the create fails with 400 `unsupported`.
+
+    SandboxNetwork:
+      type: object
+      required: [egress]
+      description: |
+        The effective network policy. A server that predates the `network`
+        option ignores it, so clients that ask for `egress: none` must check
+        this echo (the TypeScript SDK does, and destroys the sandbox on a
+        mismatch).
+      properties:
+        egress:
+          $ref: "#/components/schemas/Egress"
+
+    Sandbox:
+      type: object
+      required: [id, provider, state, template, cpu, memory_mb, timeout_s, workload_type, metadata, strategy, created_at, updated_at, expires_at, network]
+      properties:
+        id: { type: string, example: sbx_k3j5xq2m7a4bdzr6t5ycwn3e1u }
+        provider: { type: string, example: docker }
+        state: { $ref: "#/components/schemas/SandboxState" }
+        region: { type: string, description: Empty when the provider has no regions. }
+        template: { type: string }
+        cpu:
+          type: integer
+          description: |
+            vCPUs the sandbox actually has (= `sizing.effective.cpu`).
+            Usually the request, but some providers decide it themselves
+            (E2B sizes sandboxes by template; Daytona snapshots fix their
+            resources), in which case this is the provider's value. Cost is
+            computed from it.
+        memory_mb:
+          type: integer
+          description: Memory the sandbox actually has, in MB (see `cpu`).
+        timeout_s: { type: integer }
+        workload_type: { type: string }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+        strategy: { $ref: "#/components/schemas/Strategy" }
+        routing_decision_id: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        expires_at:
+          type: string
+          format: date-time
+          description: When the sandbox ends on its own (reset by set-timeout).
+        ended_at: { type: string, format: date-time }
+        end_reason:
+          type: string
+          enum: [deleted, expired, unreachable, lost]
+          description: |
+            `unreachable`: Druido could not confirm the end with the provider
+            (it was removed from the configuration, or status calls kept
+            failing long past the expiry); the sandbox is ended and priced as
+            of its expiry. `lost`: the provider lost it before its expiry
+            (see the API conventions); priced up to when Druido noticed.
+        est_cost_usd:
+          type: number
+          description: |
+            Estimated lifetime cost, set when the sandbox ends: price table x
+            actual resources x lifetime. A sandbox that expired is priced up
+            to its expiry.
+        network:
+          $ref: "#/components/schemas/SandboxNetwork"
+        sizing: { $ref: "#/components/schemas/Sizing" }
+
+    Attempt:
+      type: object
+      required: [provider, success, latency_ms]
+      properties:
+        provider: { type: string }
+        region: { type: string }
+        success: { type: boolean }
+        error_class: { $ref: "#/components/schemas/ErrorClass" }
+        error: { type: string }
+        latency_ms: { type: number }
+
+    Candidate:
+      type: object
+      required: [provider, score]
+      properties:
+        provider: { type: string }
+        region: { type: string }
+        score:
+          type: number
+          description: |
+            The strategy's raw measure for this provider, oriented so higher
+            is better (priority: -rank; cheapest: -USD/hour; fastest: -p50
+            ms; reliable: success rate). It explains the ranking but is not
+            the order: health demotion, size-fit demotion and exploration
+            move candidates without changing their scores, so scores may be
+            non-monotonic along `candidates`. Only comparable within one
+            decision.
+        reason: { type: string }
+        sizing: { $ref: "#/components/schemas/CandidateSizing" }
+
+    RoutingSummary:
+      type: object
+      required: [decision_id, strategy, explored, candidates, attempts, router_overhead_ms]
+      properties:
+        decision_id: { type: string }
+        strategy: { $ref: "#/components/schemas/Strategy" }
+        explored: { type: boolean }
+        candidates:
+          type: array
+          items: { $ref: "#/components/schemas/Candidate" }
+        attempts:
+          type: array
+          items: { $ref: "#/components/schemas/Attempt" }
+        router_overhead_ms:
+          type: number
+          description: Router overhead (see the API conventions) before the first create attempt.
+
+    CreateSandboxResponse:
+      allOf:
+        - $ref: "#/components/schemas/Sandbox"
+        - type: object
+          required: [routing, cold]
+          properties:
+            routing: { $ref: "#/components/schemas/RoutingSummary" }
+            cold:
+              type: boolean
+              description: The create paid a one-off cost (e.g. image pull).
+
+    ExecRequest:
+      type: object
+      required: [cmd]
+      properties:
+        cmd:
+          type: string
+          minLength: 1
+          description: Shell command line, run by `shell`.
+        shell:
+          type: string
+          enum: [sh, bash, auto]
+          description: |
+            Default `sh`. `sh` runs `sh -c cmd` (POSIX sh; present in every image).
+            `bash` runs `bash -l -c cmd`, a login bash as E2B's SDKs do; on an
+            image without bash the command exits 127 with a message on
+            stderr. `auto` runs `bash -l -c cmd` where the image has bash and
+            `sh -c cmd` otherwise.
+        env:
+          type: object
+          additionalProperties: { type: string }
+          description: Extra environment for this command only.
+        cwd:
+          type: string
+          description: Working directory. Absent means the provider default.
+        timeout_ms:
+          type: integer
+          minimum: 1
+          maximum: 86400000
+          description: |
+            Command timeout in milliseconds. Default 60000 (DRUIDO_EXEC_TIMEOUT);
+            at most the server's maximum lifetime (DRUIDO_MAX_TIMEOUT_S x
+            1000, default 86400000). When it elapses the command is killed
+            and the call fails with HTTP 504 `command_timeout` (class
+            `user_error`: it never counts against the provider).
+        label:
+          $ref: "#/components/schemas/OpLabel"
+
+    ExecResult:
+      type: object
+      required: [stdout, stderr, exit_code, duration_ms]
+      properties:
+        stdout: { type: string }
+        stderr: { type: string }
+        exit_code: { type: integer }
+        duration_ms:
+          type: number
+          description: |
+            The command's own run time as the provider adapter observed it
+            (from when the command started, not from when the request
+            arrived). Recorded on the operation; stats report the rest of
+            the call's latency as `provider_overhead_ms`.
+        stdout_truncated:
+          type: boolean
+          description: Present and true when stdout exceeded DRUIDO_MAX_EXEC_OUTPUT_BYTES and the rest was dropped.
+        stderr_truncated:
+          type: boolean
+          description: Same for stderr.
+
+    ExecOutputEvent:
+      type: object
+      description: Payload of `stdout` and `stderr` SSE events.
+      required: [data]
+      properties:
+        data: { type: string }
+
+    ExecExitEvent:
+      type: object
+      description: Payload of the terminal `exit` SSE event.
+      required: [exit_code, duration_ms]
+      properties:
+        exit_code: { type: integer }
+        duration_ms: { type: number }
+
+    ExecErrorEvent:
+      description: Payload of the terminal `error` SSE event (same shape as Error).
+      $ref: "#/components/schemas/Error"
+
+    Capabilities:
+      type: object
+      required: [streaming_exec, exec_env, exec_cwd, exec_timeout, set_timeout, files, max_cpu, max_memory_mb, max_timeout_s, egress_none, host_isolated]
+      properties:
+        streaming_exec: { type: boolean }
+        exec_env: { type: boolean }
+        exec_cwd: { type: boolean }
+        exec_timeout: { type: boolean }
+        set_timeout: { type: boolean }
+        files: { type: boolean }
+        default_template: { type: string }
+        max_cpu: { type: integer, description: 0 means no known limit. }
+        max_memory_mb: { type: integer, description: 0 means no known limit. }
+        max_timeout_s: { type: integer, description: 0 means no known limit. }
+        egress_none:
+          type: boolean
+          description: "The provider can enforce `network.egress: none`."
+        host_isolated:
+          type: boolean
+          description: |
+            With the default egress, sandboxes cannot reach the machine they
+            run on, private, CGNAT or link-local ranges, or cloud metadata.
+
+    LatencySummary:
+      type: object
+      description: Milliseconds over successful operations.
+      required: [count, mean, p50, p95, p99]
+      properties:
+        count: { type: integer }
+        mean: { type: number }
+        p50: { type: number }
+        p95: { type: number }
+        p99: { type: number }
+
+    ErrorsByClass:
+      type: object
+      additionalProperties: { type: integer }
+      description: Failure counts keyed by ErrorClass.
+
+    ProviderOpStats:
+      type: object
+      required: [op, count, successes, user_errors, provider_failures, command_timeouts, success_rate, latency_ms, warm_latency_ms, errors_by_class]
+      properties:
+        op: { $ref: "#/components/schemas/OpType" }
+        count: { type: integer }
+        successes: { type: integer }
+        user_errors: { type: integer }
+        provider_failures: { type: integer }
+        command_timeouts:
+          type: integer
+          description: Commands killed at their own timeout_ms (part of user_errors).
+        success_rate:
+          type: number
+          description: successes / (count - user_errors); 0 when the denominator is 0.
+        latency_ms: { $ref: "#/components/schemas/LatencySummary" }
+        warm_latency_ms:
+          $ref: "#/components/schemas/LatencySummary"
+          description: Successful operations that were not cold starts (what `fastest` ranks on).
+        errors_by_class: { $ref: "#/components/schemas/ErrorsByClass" }
+
+    RouteHealth:
+      type: object
+      description: The router's failure breaker for a provider.
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [closed, open, half_open]
+          description: |
+            `closed`: healthy. `open`: demoted behind healthy providers until
+            `until`. `half_open`: cooldown over, one probe create at a time.
+        until: { type: string, format: date-time }
+        reason: { type: string }
+
+    TelemetryCounters:
+      type: object
+      description: Cumulative counters of this server's operation recorder.
+      required: [enqueued, written, failed, dropped, queued]
+      properties:
+        enqueued: { type: integer }
+        written: { type: integer }
+        failed: { type: integer, description: "Accepted but not written (rejected by the store, or the store was unavailable)." }
+        dropped: { type: integer, description: Lost because the queue was full or the recorder closed. }
+        queued: { type: integer }
+
+    ProviderInfo:
+      type: object
+      required: [name, health, capabilities, regions, stats]
+      properties:
+        name: { type: string }
+        health:
+          type: string
+          enum: [ok, error, unknown]
+        health_error: { type: string }
+        capabilities: { $ref: "#/components/schemas/Capabilities" }
+        regions:
+          type: array
+          items: { type: string }
+        routing: { $ref: "#/components/schemas/RouteHealth" }
+        stats:
+          type: array
+          description: One entry per op with data in the window.
+          items: { $ref: "#/components/schemas/ProviderOpStats" }
+        warnings:
+          type: array
+          description: |
+            Operator-facing configuration warnings, e.g. Docker's host guard
+            not being installed (see README, "Docker sandbox isolation").
+          items: { type: string }
+
+    OpType:
+      type: string
+      enum: [create, exec, read_file, write_file, set_timeout, status, destroy]
+
+    GroupFields:
+      type: object
+      description: Grouping dimensions; empty string when not grouped by that dimension.
+      required: [provider, region, workload_type, label]
+      properties:
+        provider: { type: string }
+        region: { type: string }
+        workload_type: { type: string }
+        label: { type: string }
+
+    OpStats:
+      allOf:
+        - $ref: "#/components/schemas/GroupFields"
+        - type: object
+          required: [op, count, successes, user_errors, provider_failures, command_timeouts, failure_rate, latency_ms, provider_overhead_ms, errors_by_class, router_overhead_mean_ms]
+          properties:
+            op: { $ref: "#/components/schemas/OpType" }
+            count: { type: integer }
+            successes: { type: integer }
+            user_errors: { type: integer }
+            provider_failures: { type: integer }
+            command_timeouts:
+              type: integer
+              description: Commands killed at their own timeout_ms (part of user_errors, never provider failures).
+            failure_rate:
+              type: number
+              description: provider_failures / (count - user_errors).
+            latency_ms: { $ref: "#/components/schemas/LatencySummary" }
+            provider_overhead_ms:
+              $ref: "#/components/schemas/LatencySummary"
+              description: |
+                `latency_ms` minus the command's own run time, over the
+                successful execs whose adapter reported it: the provider and
+                transport time of a call without the command. Zero for
+                other ops.
+            errors_by_class: { $ref: "#/components/schemas/ErrorsByClass" }
+            router_overhead_mean_ms: { type: number }
+
+    CostStats:
+      allOf:
+        - $ref: "#/components/schemas/GroupFields"
+        - type: object
+          required: [sandboxes, total_cost_usd, successful_execs, cost_per_successful_exec_usd]
+          properties:
+            sandboxes: { type: integer, description: Sandboxes that ended in the window. }
+            total_cost_usd: { type: number }
+            successful_execs: { type: integer }
+            cost_per_successful_exec_usd:
+              type: [number, "null"]
+              description: Null when there were no successful execs.
+
+    ColdWarmStats:
+      description: |
+        Successful creates and execs only (a failed create has no cold flag
+        and no latency); failures are counted in `operations`.
+      allOf:
+        - $ref: "#/components/schemas/GroupFields"
+        - type: object
+          required: [op, cold, count, latency_ms]
+          properties:
+            op:
+              type: string
+              enum: [create, exec]
+            cold: { type: boolean }
+            count: { type: integer, description: Successful operations (= latency_ms.count). }
+            latency_ms: { $ref: "#/components/schemas/LatencySummary" }
+
+    StrategyStats:
+      type: object
+      required: [strategy, chosen, explored, decisions, successes, failovers, create_latency_ms, router_overhead_mean_ms, ended_sandboxes, total_cost_usd, successful_execs, cost_per_successful_exec_usd]
+      properties:
+        strategy: { $ref: "#/components/schemas/Strategy" }
+        chosen: { type: string, description: Provider that succeeded; empty when all attempts failed. }
+        explored: { type: boolean }
+        decisions: { type: integer }
+        successes: { type: integer }
+        failovers: { type: integer, description: Decisions with more than one attempt. }
+        create_latency_ms: { $ref: "#/components/schemas/LatencySummary" }
+        router_overhead_mean_ms: { type: number }
+        ended_sandboxes: { type: integer }
+        total_cost_usd: { type: number }
+        successful_execs: { type: integer }
+        cost_per_successful_exec_usd:
+          type: [number, "null"]
+
+    StatsReport:
+      type: object
+      required: [since, until, group_by, operations, cost, cold_warm, strategies]
+      properties:
+        since: { type: string, format: date-time }
+        until: { type: string, format: date-time }
+        group_by:
+          type: array
+          items:
+            type: string
+            enum: [provider, region, workload_type, label]
+        operations:
+          type: array
+          items: { $ref: "#/components/schemas/OpStats" }
+        cost:
+          type: array
+          items: { $ref: "#/components/schemas/CostStats" }
+        cold_warm:
+          type: array
+          items: { $ref: "#/components/schemas/ColdWarmStats" }
+        strategies:
+          type: array
+          items: { $ref: "#/components/schemas/StrategyStats" }
