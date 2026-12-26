@@ -23,6 +23,11 @@ ServerErrorCode = Literal[
     "template_unavailable",
     "provider_error",
     "no_candidates",
+    "volume_not_found",
+    "volume_attached",
+    "volume_dirty",
+    "compute_lost_recovered",
+    "mount_failed",
     "internal",
     "canceled",
 ]
@@ -39,6 +44,11 @@ ErrorCode = Literal[
     "template_unavailable",
     "provider_error",
     "no_candidates",
+    "volume_not_found",
+    "volume_attached",
+    "volume_dirty",
+    "compute_lost_recovered",
+    "mount_failed",
     "internal",
     "canceled",
     "request_timeout",
@@ -52,7 +62,7 @@ SandboxState = Literal["running", "stopped", "ended"]
 SizeFit = Literal["demote", "strict", "off"]
 SizeSource = Literal["request", "provider", "config", "assumed"]
 NetworkEgress = Literal["allow", "none"]
-EndReason = Literal["deleted", "expired", "unreachable", "lost"]
+EndReason = Literal["deleted", "expired", "unreachable", "lost", "migrated"]
 CommandShell = Literal["sh", "bash", "auto"]
 OpType = Literal[
     "create",
@@ -62,7 +72,16 @@ OpType = Literal[
     "set_timeout",
     "status",
     "destroy",
+    "volume_create",
+    "volume_delete",
+    "volume_mount",
+    "volume_sync",
+    "sandbox_migrate",
+    "sandbox_failover",
 ]
+VolumeState = Literal["creating", "ready", "deleting", "deleted"]
+MountMode = Literal["rw_exclusive", "ro", "rw_shared"]
+CredentialSource = Literal["managed", "byok"]
 ColdWarmOp = Literal["create", "exec"]
 GroupByDimension = Literal["provider", "region", "workload_type", "label"]
 ProviderHealth = Literal["ok", "error", "unknown"]
@@ -101,6 +120,66 @@ class NetworkOptions:
     """Outbound network policy for a sandbox."""
 
     egress: NetworkEgress = "allow"
+
+
+class PortabilityPolicyDict(TypedDict, total=False):
+    auto_failover: bool
+    sync_after_exec: bool
+    checkpoint_before_exec: bool
+    max_failovers: int
+
+
+@dataclass(frozen=True, slots=True)
+class PortabilityPolicy:
+    """Automatic failover, flush-barrier, and pre-exec checkpoint policy."""
+
+    auto_failover: bool | None = None
+    sync_after_exec: bool | None = None
+    checkpoint_before_exec: bool | None = None
+    max_failovers: int | None = None
+
+
+class _MountRequestRequired(TypedDict):
+    volume_id: str
+
+
+class MountRequestDict(_MountRequestRequired, total=False):
+    path: str
+    mode: MountMode
+    subpath: str
+
+
+@dataclass(frozen=True, slots=True)
+class MountRequest:
+    """Volume mount specification passed to ``sandboxes.create()``."""
+
+    volume_id: str
+    path: str | None = None
+    mode: MountMode | None = None
+    subpath: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxMount:
+    """Active volume attachment echoed on a sandbox record."""
+
+    volume_id: str
+    path: str
+    mode: MountMode
+    lease_epoch: int
+    subpath: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryDetails:
+    """Structured recovery metadata carried by ``ComputeLostRecoveredError``."""
+
+    recovered: bool
+    provider: str
+    compute_generation: int
+    volume_dirty: bool
+    partial_stdout: str | None = None
+    partial_stderr: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +253,10 @@ class SandboxInfo:
     end_reason: EndReason | None = None
     est_cost_usd: float | None = None
     sizing: Sizing | None = None
+    mounts: list[SandboxMount] = field(default_factory=list)
+    compute_generation: int | None = None
+    failover_count: int | None = None
+    portability: PortabilityPolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +298,37 @@ class RoutingInfo:
     sizing: Sizing | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class RoutingSummary:
+    """Routing decision summary returned by migrate and recover operations."""
+
+    decision_id: str
+    strategy: RoutingStrategy
+    explored: bool
+    candidates: list[RoutingCandidate]
+    attempts: list[RoutingAttempt]
+    router_overhead_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class MigrateResult:
+    """Response from ``POST /v1/sandboxes/{id}/migrate``."""
+
+    sandbox: SandboxInfo
+    routing: RoutingSummary
+    previous_provider: str
+    compute_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class RecoverResult:
+    """Response from ``POST /v1/sandboxes/{id}/recover``."""
+
+    sandbox: SandboxInfo
+    routing: RoutingSummary
+    volume_dirty: bool
+
+
 # ---------------------------------------------------------------------------
 # Exec Models
 # ---------------------------------------------------------------------------
@@ -230,6 +344,69 @@ class ExecResult:
     duration_ms: float
     stdout_truncated: bool = False
     stderr_truncated: bool = False
+    provider: str | None = None
+    compute_generation: int | None = None
+    recovered: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ExecMigratedEvent:
+    """Payload of the ``migrated`` SSE event emitted when idle-loss failover succeeds."""
+
+    previous_provider: str
+    provider: str
+    compute_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExecRetryEvent:
+    """Payload of the ``retry`` SSE event emitted before replaying an idempotent exec."""
+
+    reason: str
+    previous_provider: str
+    provider: str
+    compute_generation: int
+    checkpoint_restored: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Volume:
+    """Durable volume record returned by ``/v1/volumes`` endpoints."""
+
+    id: str
+    backend: str
+    state: VolumeState
+    lease_epoch: int
+    dirty: bool
+    created_at: datetime
+    updated_at: datetime
+    name: str | None = None
+    region: str | None = None
+    credential_source: CredentialSource | None = None
+    active_sandbox_id: str | None = None
+    last_synced_at: datetime | None = None
+    last_checkpoint: str | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class VolumeCheckpoint:
+    """Immutable named snapshot of a volume."""
+
+    id: str
+    volume_id: str
+    name: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class VolumeFileEntry:
+    """Directory entry returned by ``GET /v1/volumes/{id}/files``."""
+
+    path: str
+    is_dir: bool
+    size: int
+    mod_time: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +430,8 @@ class Capabilities:
     egress_none: bool
     host_isolated: bool
     default_template: str | None = None
+    volume_backends: list[str] = field(default_factory=list)
+    out_of_vm_volume_backends: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)

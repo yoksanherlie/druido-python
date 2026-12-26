@@ -102,8 +102,34 @@ Using a `Sandbox` as a context manager (`with client.sandboxes.create() as sb:`)
 ### Commands (`sb.exec`)
 
 - Runs under `shell="auto"` by default (login `bash -l -c` where installed, POSIX `sh -c` fallback on minimal images like Alpine); pass `shell="sh"` or `shell="bash"` to force one.
-- **Returns `ExecResult` directly even on non-zero exit codes** (`check=False` default). Pass `check=True` to raise `CommandExitError` (carrying `.result`, `.exit_code`, `.stdout`, `.stderr`, `.duration_ms`, `.stdout_truncated`, `.stderr_truncated`).
-- Pass `on_stdout` or `on_stderr` to switch to Server-Sent Events streaming (`Accept: text/event-stream`). Both sync and async callbacks are supported in `AsyncSandbox.exec()`.
+- **Returns `ExecResult` directly even on non-zero exit codes** (`check=False` default). Pass `check=True` to raise `CommandExitError` (carrying `.result`, `.exit_code`, `.stdout`, `.stderr`, `.duration_ms`, `.stdout_truncated`, `.stderr_truncated`, `.provider`, `.compute_generation`, `.recovered`).
+- Pass `idempotent=True` to opt into rollback-and-replay on mid-exec compute loss when `checkpoint_before_exec=True`.
+- Pass `on_stdout`, `on_stderr`, `on_migrated`, or `on_retry` to switch to Server-Sent Events streaming (`Accept: text/event-stream`). Both sync and async callbacks are supported in `AsyncSandbox.exec()`.
+
+### Volumes (`client.volumes`) & Portability
+
+```python
+from druido import MountRequest, PortabilityPolicy
+
+vol = client.volumes.create(name="agent-state", backend="archil", region="us-east-1")
+client.volumes.write_file(vol.id, "config.json", '{"ready": true}')
+entries = client.volumes.list_files(vol.id)
+data = client.volumes.read_file(vol.id, "config.json")
+
+ckpt = client.volumes.create_checkpoint(vol.id, "pre-run")
+checkpoints = client.volumes.list_checkpoints(vol.id)
+fork = client.volumes.create(from_volume_id=vol.id, from_checkpoint=ckpt.name)
+
+with client.sandboxes.create(
+    mounts=[MountRequest(volume_id=vol.id, path="/workspace", mode="rw_exclusive")],
+    portability=PortabilityPolicy(auto_failover=True, sync_after_exec=True),
+) as sb:
+    migrated = sb.migrate(exclude_current=True)
+    recovered = sb.recover(timeout=300, restore_checkpoint=ckpt.name)
+
+client.volumes.sync(vol.id)
+client.volumes.delete(vol.id, force=False)
+```
 
 ### Files (`sb.files`)
 
@@ -135,10 +161,15 @@ Every error inherits from `DruidoError` and carries `code`, `error_class`, `stat
 - `NotFoundError` (404)
   - `SandboxNotFoundError` (`sandbox_not_found`)
   - `SandboxFileNotFoundError` (`not_found`)
+  - `VolumeNotFoundError` (`volume_not_found`)
 - `ConflictError` (`conflict` / 409 — sandbox is stopped)
+  - `VolumeAttachedError` (`volume_attached` — volume attached to a running sandbox)
+  - `VolumeDirtyError` (`volume_dirty` — volume has unverified writes after unclean loss)
+  - `ComputeLostRecoveredError` (`compute_lost_recovered` — carries parsed `.recovery: RecoveryDetails | None`)
 - `DruidoTimeoutError` (`timeout`, `request_timeout` / 504)
   - `CommandTimeoutError` (`command_timeout` — command exceeded its `timeout`)
 - `ProviderError` (`provider_error` / 502)
+  - `MountFailedError` (`mount_failed` — attaching/mounting a volume failed)
 - `NoCandidatesError` (`no_candidates` / 503)
 - `CommandExitError` (`exit_code` — raised when `sb.exec(..., check=True)` exits non-zero)
 - `APIConnectionError` (`network_error`)
@@ -147,7 +178,7 @@ Every error inherits from `DruidoError` and carries `code`, `error_class`, `stat
 ## Safety & Transport Semantics
 
 - **Fail-closed egress:** When `network=NetworkOptions(egress="none")` is requested, `sandboxes.create()` verifies the server echoed `network.egress == "none"`; otherwise it destroys the sandbox and raises `DruidoError(code="unsupported")`.
-- **Retry safety:** Only idempotent `GET` requests (`health`, `sandboxes.get`, `sandboxes.list`, `files.read_*`, `files.stream`, `providers.list`, `stats.get`) retry on transport-level network errors. Creates, execs, file writes, timeout updates, and deletes are never retried.
+- **Retry safety:** Only idempotent `GET` requests (`health`, `sandboxes.get`, `sandboxes.list`, `volumes.get`, `volumes.list`, `volumes.list_checkpoints`, `volumes.read_file`, `volumes.list_files`, `files.read_*`, `files.stream`, `providers.list`, `stats.get`) retry on transport-level network errors. Creates, execs, migrations, recoveries, syncs, checkpoint creates, file writes, timeout updates, and deletes are never retried.
 
 ## Development
 
