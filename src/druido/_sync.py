@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import builtins
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
-from typing import IO, Any, cast
+from typing import IO, Any, TypeVar, cast
 from urllib.parse import quote
 
 import httpx
@@ -20,45 +21,73 @@ from ._errors import (
     InvalidArgumentError,
     SandboxNotFoundError,
     StreamError,
+    VolumeNotFoundError,
     error_from_envelope,
 )
 from ._http import (
     SyncHttpClient,
     parse_sse_error,
     parse_sse_exit,
+    parse_sse_migrated,
     parse_sse_output,
+    parse_sse_retry,
     resolve_call_timeout,
 )
 from ._models import (
     DEFAULT_COMMAND_SHELL,
     CommandShell,
+    ExecMigratedEvent,
     ExecResult,
+    ExecRetryEvent,
     GroupByDimension,
     HealthStatus,
+    MigrateResult,
+    MountRequest,
+    MountRequestDict,
     NetworkOptions,
     NetworkOptionsDict,
+    PortabilityPolicy,
+    PortabilityPolicyDict,
     ProvidersResponse,
+    RecoverResult,
     RoutingInfo,
     RoutingOptions,
     RoutingOptionsDict,
+    RoutingStrategy,
     SandboxInfo,
     SandboxState,
     StatsReport,
+    Volume,
+    VolumeCheckpoint,
+    VolumeFileEntry,
+    VolumeState,
 )
 from ._parse import (
     build_create_sandbox_body,
+    build_create_volume_body,
+    build_exec_body,
+    build_migrate_sandbox_body,
+    build_recover_sandbox_body,
+    coerce_mounts,
     coerce_network,
+    coerce_portability,
     coerce_routing,
     format_rfc3339,
     parse_exec_result,
     parse_health_status,
+    parse_migrate_result,
     parse_providers_response,
+    parse_recover_result,
     parse_routing_info,
     parse_sandbox_info,
     parse_stats_report,
-    seconds_to_exec_timeout_ms,
+    parse_volume,
+    parse_volume_checkpoint,
+    parse_volume_file_entry,
     seconds_to_timeout_s,
-    validate_shell,
+    validate_checkpoint_name,
+    validate_limit,
+    validate_volume_state,
     validate_window_s,
 )
 from ._sse import SSEParser
@@ -66,8 +95,12 @@ from ._sse import SSEParser
 DEFAULT_COMMAND_TIMEOUT_S = 60.0
 _SSE_KEEPALIVE_READ_FLOOR_S = 45.0
 
+_T = TypeVar("_T")
+
 SyncUploadData = str | bytes | bytearray | memoryview | IO[bytes] | IO[str] | Iterable[bytes]
 SyncOutputCallback = Callable[[str], Any]
+SyncMigratedCallback = Callable[[ExecMigratedEvent], Any]
+SyncRetryCallback = Callable[[ExecRetryEvent], Any]
 
 
 class _CallbackFailure(Exception):
@@ -77,6 +110,10 @@ class _CallbackFailure(Exception):
 
 def _sandbox_path(sandbox_id: str) -> str:
     return f"/v1/sandboxes/{quote(sandbox_id, safe='')}"
+
+
+def _volume_path(volume_id: str) -> str:
+    return f"/v1/volumes/{quote(volume_id, safe='')}"
 
 
 def _check_path(path: str) -> None:
@@ -110,11 +147,11 @@ def _to_sync_content(data: SyncUploadData) -> bytes | Iterable[bytes]:
     )
 
 
-def _invoke_sync_cb(cb: SyncOutputCallback | None, chunk: str) -> None:
+def _invoke_sync_cb(cb: Callable[[_T], Any] | None, payload: _T) -> None:
     if cb is None:
         return
     try:
-        cb(chunk)
+        cb(payload)
     except BaseException as exc:
         raise _CallbackFailure(exc) from exc
 
@@ -244,8 +281,11 @@ class Sandbox:
         cwd: str | None = None,
         timeout: int | float = DEFAULT_COMMAND_TIMEOUT_S,
         label: str | None = None,
+        idempotent: bool = False,
         on_stdout: SyncOutputCallback | None = None,
         on_stderr: SyncOutputCallback | None = None,
+        on_migrated: SyncMigratedCallback | None = None,
+        on_retry: SyncRetryCallback | None = None,
         check: bool = False,
         request_timeout: float | None = None,
     ) -> ExecResult:
@@ -258,30 +298,26 @@ class Sandbox:
             cwd: Working directory for this command.
             timeout: Command timeout in **seconds** (default 60; ``0`` = no limit, up to 24h).
             label: Optional operation label for ``GET /v1/stats?group_by=label``.
+            idempotent: Allow rollback to the pre-exec checkpoint and replay if compute dies mid-exec.
             on_stdout: Optional streaming callback for stdout chunks (enables SSE).
             on_stderr: Optional streaming callback for stderr chunks (enables SSE).
+            on_migrated: Optional callback fired on SSE ``migrated`` events (enables SSE).
+            on_retry: Optional callback fired on SSE ``retry`` events (enables SSE).
             check: If ``True``, raise :class:`CommandExitError` when ``exit_code != 0``.
             request_timeout: Per-call HTTP timeout override in seconds.
         """
-        if not isinstance(cmd, str) or not cmd.strip():
-            raise InvalidArgumentError("cmd must be a non-empty string", code="invalid_argument")
-        validated_shell = validate_shell(shell)
-        command_ms = seconds_to_exec_timeout_ms(timeout, "timeout")
-
-        body: dict[str, Any] = {
-            "cmd": cmd,
-            "shell": validated_shell,
-            "timeout_ms": command_ms,
-        }
-        if env:
-            body["env"] = dict(env)
-        if cwd is not None:
-            body["cwd"] = cwd
-        if label is not None:
-            body["label"] = label
+        body, command_ms = build_exec_body(
+            cmd=cmd,
+            shell=shell,
+            env=env,
+            cwd=cwd,
+            timeout=timeout,
+            label=label,
+            idempotent=idempotent,
+        )
 
         eff_req_timeout = resolve_call_timeout(request_timeout, self._http.config.request_timeout)
-        streaming = on_stdout is not None or on_stderr is not None
+        streaming = any(cb is not None for cb in (on_stdout, on_stderr, on_migrated, on_retry))
 
         if streaming:
             result = self._exec_streaming(
@@ -290,6 +326,8 @@ class Sandbox:
                 eff_req_timeout=eff_req_timeout,
                 on_stdout=on_stdout,
                 on_stderr=on_stderr,
+                on_migrated=on_migrated,
+                on_retry=on_retry,
             )
         else:
             if timeout == 0 or eff_req_timeout is None:
@@ -307,6 +345,8 @@ class Sandbox:
             )
             result = parse_exec_result(raw)
 
+        if result.provider:
+            self.provider = result.provider
         if check and result.exit_code != 0:
             raise CommandExitError(result)
         return result
@@ -319,6 +359,8 @@ class Sandbox:
         eff_req_timeout: float | None,
         on_stdout: SyncOutputCallback | None,
         on_stderr: SyncOutputCallback | None,
+        on_migrated: SyncMigratedCallback | None,
+        on_retry: SyncRetryCallback | None,
     ) -> ExecResult:
         if timeout == 0 or eff_req_timeout is None:
             read_timeout: float | None = None
@@ -352,42 +394,53 @@ class Sandbox:
                 stdout_parts: list[str] = []
                 stderr_parts: list[str] = []
 
+                def handle_event(event: str, data: str) -> ExecResult | None:
+                    if event == "stdout":
+                        text = parse_sse_output(data, request_id)
+                        stdout_parts.append(text)
+                        _invoke_sync_cb(on_stdout, text)
+                    elif event == "stderr":
+                        text = parse_sse_output(data, request_id)
+                        stderr_parts.append(text)
+                        _invoke_sync_cb(on_stderr, text)
+                    elif event == "migrated":
+                        migrated = parse_sse_migrated(data, request_id)
+                        if migrated.provider:
+                            self.provider = migrated.provider
+                        _invoke_sync_cb(on_migrated, migrated)
+                    elif event == "retry":
+                        retry = parse_sse_retry(data, request_id)
+                        if retry.provider:
+                            self.provider = retry.provider
+                        # Server flushes dead-attempt output before emitting retry; reset so ExecResult reflects the replay.
+                        stdout_parts.clear()
+                        stderr_parts.clear()
+                        _invoke_sync_cb(on_retry, retry)
+                    elif event == "exit":
+                        return parse_sse_exit(
+                            data,
+                            request_id,
+                            stdout="".join(stdout_parts),
+                            stderr="".join(stderr_parts),
+                        )
+                    elif event == "error":
+                        err_body = parse_sse_error(data, request_id)
+                        raise error_from_envelope(err_body, request_id=request_id)
+                    return None
+
                 for chunk in resp.iter_bytes():
                     if not chunk:
                         continue
                     for ev in parser.push(chunk):
-                        if ev.event == "stdout":
-                            text = parse_sse_output(ev.data, request_id)
-                            stdout_parts.append(text)
-                            _invoke_sync_cb(on_stdout, text)
-                        elif ev.event == "stderr":
-                            text = parse_sse_output(ev.data, request_id)
-                            stderr_parts.append(text)
-                            _invoke_sync_cb(on_stderr, text)
-                        elif ev.event == "exit":
-                            exit_code, duration_ms = parse_sse_exit(ev.data, request_id)
-                            return ExecResult(
-                                stdout="".join(stdout_parts),
-                                stderr="".join(stderr_parts),
-                                exit_code=exit_code,
-                                duration_ms=duration_ms,
-                            )
-                        elif ev.event == "error":
-                            err_body = parse_sse_error(ev.data, request_id)
-                            raise error_from_envelope(err_body, request_id=request_id)
+                        res_ev = handle_event(ev.event, ev.data)
+                        if res_ev is not None:
+                            return res_ev
 
                 for ev in parser.end():
-                    if ev.event == "exit":
-                        exit_code, duration_ms = parse_sse_exit(ev.data, request_id)
-                        return ExecResult(
-                            stdout="".join(stdout_parts),
-                            stderr="".join(stderr_parts),
-                            exit_code=exit_code,
-                            duration_ms=duration_ms,
-                        )
-                    if ev.event == "error":
-                        err_body = parse_sse_error(ev.data, request_id)
-                        raise error_from_envelope(err_body, request_id=request_id)
+                    if ev.event in {"exit", "error"}:
+                        res_ev = handle_event(ev.event, ev.data)
+                        if res_ev is not None:
+                            return res_ev
 
                 raise StreamError(
                     "stream ended before the command finished",
@@ -396,6 +449,68 @@ class Sandbox:
                 )
         except _CallbackFailure as cb_err:
             raise cb_err.inner from None
+
+    def migrate(
+        self,
+        *,
+        providers: Sequence[str] | None = None,
+        region: str | None = None,
+        strategy: RoutingStrategy | None = None,
+        exclude_current: bool | None = None,
+        force: bool = False,
+        request_timeout: float | None = None,
+    ) -> MigrateResult:
+        """Live-migrate this portable sandbox to another eligible provider."""
+        body = build_migrate_sandbox_body(
+            providers=providers,
+            region=region,
+            strategy=strategy,
+            exclude_current=exclude_current,
+            force=force,
+        )
+        raw = self._http.json(
+            "POST",
+            f"{_sandbox_path(self.id)}/migrate",
+            json_body=body,
+            timeout=request_timeout,
+            default_timeout=self._http.config.create_timeout,
+            retry=False,
+        )
+        result = parse_migrate_result(raw)
+        self.provider = result.sandbox.provider
+        self.region = result.sandbox.region
+        return result
+
+    def recover(
+        self,
+        *,
+        providers: Sequence[str] | None = None,
+        region: str | None = None,
+        strategy: RoutingStrategy | None = None,
+        timeout: int | float | None = None,
+        restore_checkpoint: str | None = None,
+        request_timeout: float | None = None,
+    ) -> RecoverResult:
+        """Recover a stopped or lost portable sandbox onto fresh compute."""
+        body = build_recover_sandbox_body(
+            providers=providers,
+            region=region,
+            strategy=strategy,
+            timeout=timeout,
+            restore_checkpoint=restore_checkpoint,
+        )
+        raw = self._http.json(
+            "POST",
+            f"{_sandbox_path(self.id)}/recover",
+            json_body=body,
+            timeout=request_timeout,
+            default_timeout=self._http.config.create_timeout,
+            retry=False,
+        )
+        result = parse_recover_result(raw)
+        self.provider = result.sandbox.provider
+        self.region = result.sandbox.region
+        return result
 
     def get_info(self, *, request_timeout: float | None = None) -> SandboxInfo:
         """Fetch fresh sandbox state and metadata from the server."""
@@ -470,6 +585,8 @@ class Sandboxes:
         workload_type: str | None = None,
         routing: RoutingOptions | RoutingOptionsDict | None = None,
         network: NetworkOptions | NetworkOptionsDict | None = None,
+        mounts: Sequence[MountRequest | MountRequestDict] | None = None,
+        portability: PortabilityPolicy | PortabilityPolicyDict | None = None,
         request_timeout: float | None = None,
     ) -> Sandbox:
         """Create a sandbox and return a live :class:`Sandbox` handle."""
@@ -477,6 +594,8 @@ class Sandboxes:
             coerce_routing(routing) if routing is not None else self._http.config.default_routing
         )
         resolved_network = coerce_network(network)
+        resolved_mounts = coerce_mounts(mounts)
+        resolved_portability = coerce_portability(portability)
         resolved_workload = (
             workload_type if workload_type is not None else self._http.config.default_workload_type
         )
@@ -490,6 +609,8 @@ class Sandboxes:
             workload_type=resolved_workload,
             routing=resolved_routing,
             network=resolved_network,
+            mounts=resolved_mounts,
+            portability=resolved_portability,
         )
 
         raw = self._http.json(
@@ -581,12 +702,7 @@ class Sandboxes:
         if provider is not None:
             params["provider"] = provider
         if limit is not None:
-            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 1000:
-                raise InvalidArgumentError(
-                    "limit must be an integer between 1 and 1000",
-                    code="invalid_argument",
-                )
-            params["limit"] = limit
+            params["limit"] = validate_limit(limit)
 
         raw = self._http.json(
             "GET",
@@ -635,6 +751,202 @@ class Sandboxes:
             if missing_ok:
                 return False
             raise
+
+
+class Volumes:
+    """Durable volume lifecycle, checkpoints, and direct file access (``client.volumes``)."""
+
+    def __init__(self, http: SyncHttpClient) -> None:
+        self._http = http
+
+    def create(
+        self,
+        *,
+        name: str | None = None,
+        backend: str | None = None,
+        region: str | None = None,
+        metadata: Mapping[str, str] | None = None,
+        from_volume_id: str | None = None,
+        from_checkpoint: str | None = None,
+        request_timeout: float | None = None,
+    ) -> Volume:
+        """Create or branch a durable volume."""
+        body = build_create_volume_body(
+            name=name,
+            backend=backend,
+            region=region,
+            metadata=metadata,
+            from_volume_id=from_volume_id,
+            from_checkpoint=from_checkpoint,
+        )
+        raw = self._http.json(
+            "POST",
+            "/v1/volumes",
+            json_body=body,
+            timeout=request_timeout,
+            retry=False,
+        )
+        return parse_volume(raw)
+
+    def list(
+        self,
+        *,
+        backend: str | None = None,
+        state: VolumeState | None = None,
+        limit: int | None = None,
+        request_timeout: float | None = None,
+    ) -> list[Volume]:
+        """List persistent volumes."""
+        params: dict[str, str | int] = {}
+        if backend is not None:
+            params["backend"] = backend
+        if state is not None:
+            params["state"] = validate_volume_state(state)
+        if limit is not None:
+            params["limit"] = validate_limit(limit)
+        raw = self._http.json(
+            "GET",
+            "/v1/volumes",
+            params=params or None,
+            timeout=request_timeout,
+            retry=True,
+        )
+        return [parse_volume(v) for v in (raw.get("volumes") or [])]
+
+    def get(self, volume_id: str, *, request_timeout: float | None = None) -> Volume:
+        """Get metadata for a volume."""
+        raw = self._http.json(
+            "GET",
+            _volume_path(volume_id),
+            timeout=request_timeout,
+            retry=True,
+        )
+        return parse_volume(raw)
+
+    def delete(
+        self,
+        volume_id: str,
+        *,
+        force: bool = False,
+        missing_ok: bool = False,
+        request_timeout: float | None = None,
+    ) -> bool:
+        """Delete a volume. Pass ``force=True`` to revoke an orphaned attachment."""
+        params: dict[str, str] | None = {"force": "true"} if force else None
+        try:
+            self._http.empty(
+                "DELETE",
+                _volume_path(volume_id),
+                params=params,
+                timeout=request_timeout,
+                retry=False,
+            )
+            return True
+        except VolumeNotFoundError:
+            if missing_ok:
+                return False
+            raise
+
+    def sync(self, volume_id: str, *, request_timeout: float | None = None) -> Volume:
+        """Verify and mark a volume synced."""
+        raw = self._http.json(
+            "POST",
+            f"{_volume_path(volume_id)}/sync",
+            timeout=request_timeout,
+            retry=False,
+        )
+        return parse_volume(raw)
+
+    def create_checkpoint(
+        self,
+        volume_id: str,
+        name: str,
+        *,
+        request_timeout: float | None = None,
+    ) -> VolumeCheckpoint:
+        """Create a named immutable checkpoint of a volume."""
+        body = {"name": validate_checkpoint_name(name)}
+        raw = self._http.json(
+            "POST",
+            f"{_volume_path(volume_id)}/checkpoints",
+            json_body=body,
+            timeout=request_timeout,
+            retry=False,
+        )
+        return parse_volume_checkpoint(raw)
+
+    def list_checkpoints(
+        self,
+        volume_id: str,
+        *,
+        request_timeout: float | None = None,
+    ) -> builtins.list[VolumeCheckpoint]:
+        """List checkpoints of a volume."""
+        raw = self._http.json(
+            "GET",
+            f"{_volume_path(volume_id)}/checkpoints",
+            timeout=request_timeout,
+            retry=True,
+        )
+        return [parse_volume_checkpoint(c) for c in (raw.get("checkpoints") or [])]
+
+    def read_file(
+        self,
+        volume_id: str,
+        path: str,
+        *,
+        request_timeout: float | None = None,
+    ) -> bytes:
+        """Read a file directly from a volume without booting compute."""
+        _check_path(path)
+        return self._http.read_bytes(
+            "GET",
+            f"{_volume_path(volume_id)}/files",
+            params={"path": path},
+            accept="application/octet-stream",
+            timeout=request_timeout,
+            retry=True,
+        )
+
+    def write_file(
+        self,
+        volume_id: str,
+        path: str,
+        data: SyncUploadData,
+        *,
+        request_timeout: float | None = None,
+    ) -> None:
+        """Write a file directly into a volume without booting compute."""
+        _check_path(path)
+        content = _to_sync_content(data)
+        self._http.empty(
+            "PUT",
+            f"{_volume_path(volume_id)}/files",
+            params={"path": path},
+            content=content,
+            content_type="application/octet-stream",
+            timeout=request_timeout,
+            retry=False,
+        )
+
+    def list_files(
+        self,
+        volume_id: str,
+        *,
+        dir: str | None = None,
+        request_timeout: float | None = None,
+    ) -> builtins.list[VolumeFileEntry]:
+        """List a directory inside a volume without booting compute."""
+        # Omit `path` query param because the server treats any `?path=` as a file download.
+        params: dict[str, str] | None = {"dir": dir} if dir else None
+        raw = self._http.json(
+            "GET",
+            f"{_volume_path(volume_id)}/files",
+            params=params,
+            timeout=request_timeout,
+            retry=True,
+        )
+        return [parse_volume_file_entry(e) for e in (raw.get("entries") or [])]
 
 
 class Providers:
@@ -730,6 +1042,7 @@ class Druido:
             transport=transport,
         )
         self.sandboxes = Sandboxes(self._http)
+        self.volumes = Volumes(self._http)
         self.providers = Providers(self._http)
         self.stats = Stats(self._http)
 

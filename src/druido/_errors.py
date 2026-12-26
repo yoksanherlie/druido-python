@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ._models import ExecResult, ServerErrorCode
+from ._models import ExecResult, RecoveryDetails, ServerErrorCode
 
 
 class DruidoError(Exception):
@@ -46,8 +46,43 @@ class SandboxFileNotFoundError(NotFoundError):
     """File or directory was not found inside the sandbox (``not_found``)."""
 
 
+class VolumeNotFoundError(NotFoundError):
+    """Volume does not exist, belongs to another key, or has been deleted (``volume_not_found``)."""
+
+
 class ConflictError(DruidoError):
-    """Sandbox exists but is not running (e.g. stopped by provider; HTTP 409 ``conflict``)."""
+    """Resource conflict (e.g. sandbox is stopped; HTTP 409 ``conflict``)."""
+
+
+class VolumeAttachedError(ConflictError):
+    """Volume is still attached to a running sandbox (HTTP 409 ``volume_attached``)."""
+
+
+class VolumeDirtyError(ConflictError):
+    """Volume has unverified writes after an unclean compute loss (HTTP 409 ``volume_dirty``)."""
+
+
+class ComputeLostRecoveredError(ConflictError):
+    """Compute died mid-exec and was recovered onto fresh compute (HTTP 409 ``compute_lost_recovered``)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        error_class: str | None = None,
+        status_code: int | None = None,
+        request_id: str | None = None,
+        recovery: RecoveryDetails | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            error_class=error_class,
+            status_code=status_code,
+            request_id=request_id,
+        )
+        self.recovery = recovery
 
 
 class DruidoTimeoutError(DruidoError):
@@ -60,6 +95,10 @@ class CommandTimeoutError(DruidoTimeoutError):
 
 class ProviderError(DruidoError):
     """Upstream provider failed (HTTP 502, code ``provider_error``)."""
+
+
+class MountFailedError(ProviderError):
+    """Attaching or mounting a volume on the provider failed (HTTP 502 ``mount_failed``)."""
 
 
 class NoCandidatesError(DruidoError):
@@ -93,6 +132,9 @@ class CommandExitError(DruidoError):
         self.duration_ms = result.duration_ms
         self.stdout_truncated = result.stdout_truncated
         self.stderr_truncated = result.stderr_truncated
+        self.provider = result.provider
+        self.compute_generation = result.compute_generation
+        self.recovered = result.recovered
 
 
 # Exhaustive mapping over every wire Error.code in spec/openapi.yaml
@@ -104,10 +146,15 @@ SERVER_ERROR_CODE_MAP: dict[ServerErrorCode, type[DruidoError] | None] = {
     "template_unavailable": InvalidArgumentError,
     "not_found": SandboxFileNotFoundError,
     "sandbox_not_found": SandboxNotFoundError,
+    "volume_not_found": VolumeNotFoundError,
     "conflict": ConflictError,
+    "volume_attached": VolumeAttachedError,
+    "volume_dirty": VolumeDirtyError,
+    "compute_lost_recovered": ComputeLostRecoveredError,
     "timeout": DruidoTimeoutError,
     "command_timeout": CommandTimeoutError,
     "provider_error": ProviderError,
+    "mount_failed": MountFailedError,
     "no_candidates": NoCandidatesError,
     "internal": None,
     "canceled": None,
@@ -132,6 +179,37 @@ _CLASS_ERROR_MAP: dict[str, type[DruidoError]] = {
     "timeout": DruidoTimeoutError,
     "provider_error": ProviderError,
 }
+
+
+def _parse_recovery_details(raw: Any) -> RecoveryDetails | None:
+    if not isinstance(raw, Mapping):
+        return None
+    recovered = raw.get("recovered")
+    provider = raw.get("provider")
+    gen = raw.get("compute_generation")
+    dirty = raw.get("volume_dirty")
+    if (
+        not isinstance(recovered, bool)
+        or not isinstance(provider, str)
+        or isinstance(gen, bool)
+        or not isinstance(gen, int)
+        or not isinstance(dirty, bool)
+    ):
+        return None
+    partial_stdout = raw.get("partial_stdout")
+    partial_stderr = raw.get("partial_stderr")
+    return RecoveryDetails(
+        recovered=recovered,
+        provider=provider,
+        compute_generation=gen,
+        volume_dirty=dirty,
+        partial_stdout=partial_stdout
+        if isinstance(partial_stdout, str) and partial_stdout
+        else None,
+        partial_stderr=partial_stderr
+        if isinstance(partial_stderr, str) and partial_stderr
+        else None,
+    )
 
 
 def error_from_envelope(
@@ -170,6 +248,16 @@ def error_from_envelope(
         cls = _CLASS_ERROR_MAP.get(error_class)
     if cls is None:
         cls = DruidoError
+
+    if issubclass(cls, ComputeLostRecoveredError):
+        return cls(
+            message,
+            code=code,
+            error_class=error_class,
+            status_code=status_code,
+            request_id=request_id,
+            recovery=_parse_recovery_details(err_obj.get("recovery")),
+        )
 
     return cls(
         message,

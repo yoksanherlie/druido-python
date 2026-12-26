@@ -17,6 +17,7 @@ from ._errors import (
     StreamError,
     error_from_envelope,
 )
+from ._models import ExecMigratedEvent, ExecResult, ExecRetryEvent
 from ._parse import normalize_request_timeout
 
 _REQUEST_ID_HEADER = "x-request-id"
@@ -122,7 +123,13 @@ def parse_sse_output(data: str, request_id: str | None) -> str:
     return val
 
 
-def parse_sse_exit(data: str, request_id: str | None) -> tuple[int, float]:
+def parse_sse_exit(
+    data: str,
+    request_id: str | None,
+    *,
+    stdout: str = "",
+    stderr: str = "",
+) -> ExecResult:
     obj = parse_sse_json_object(data, request_id)
     exit_code = obj.get("exit_code")
     duration_ms = obj.get("duration_ms")
@@ -137,7 +144,82 @@ def parse_sse_exit(data: str, request_id: str | None) -> tuple[int, float]:
             code="stream_error",
             request_id=request_id,
         )
-    return exit_code, float(duration_ms)
+    provider = obj.get("provider")
+    gen = obj.get("compute_generation")
+    if gen is not None and (isinstance(gen, bool) or not isinstance(gen, int)):
+        raise StreamError(
+            f"malformed exit event from server: {data[:200]}",
+            code="stream_error",
+            request_id=request_id,
+        )
+    recovered = obj.get("recovered")
+    if recovered is not None and not isinstance(recovered, bool):
+        raise StreamError(
+            f"malformed exit event from server: {data[:200]}",
+            code="stream_error",
+            request_id=request_id,
+        )
+    return ExecResult(
+        stdout=stdout,
+        stderr=stderr,
+        exit_code=exit_code,
+        duration_ms=float(duration_ms),
+        provider=provider if isinstance(provider, str) and provider else None,
+        compute_generation=gen,
+        recovered=bool(recovered) if recovered is not None else False,
+    )
+
+
+def parse_sse_migrated(data: str, request_id: str | None) -> ExecMigratedEvent:
+    obj = parse_sse_json_object(data, request_id)
+    prev = obj.get("previous_provider")
+    provider = obj.get("provider")
+    gen = obj.get("compute_generation")
+    if (
+        not isinstance(prev, str)
+        or not isinstance(provider, str)
+        or isinstance(gen, bool)
+        or not isinstance(gen, int)
+    ):
+        raise StreamError(
+            f"malformed migrated event from server: {data[:200]}",
+            code="stream_error",
+            request_id=request_id,
+        )
+    return ExecMigratedEvent(
+        previous_provider=prev,
+        provider=provider,
+        compute_generation=gen,
+    )
+
+
+def parse_sse_retry(data: str, request_id: str | None) -> ExecRetryEvent:
+    obj = parse_sse_json_object(data, request_id)
+    reason = obj.get("reason")
+    prev = obj.get("previous_provider")
+    provider = obj.get("provider")
+    gen = obj.get("compute_generation")
+    restored = obj.get("checkpoint_restored")
+    if (
+        not isinstance(reason, str)
+        or not isinstance(prev, str)
+        or not isinstance(provider, str)
+        or isinstance(gen, bool)
+        or not isinstance(gen, int)
+        or not isinstance(restored, bool)
+    ):
+        raise StreamError(
+            f"malformed retry event from server: {data[:200]}",
+            code="stream_error",
+            request_id=request_id,
+        )
+    return ExecRetryEvent(
+        reason=reason,
+        previous_provider=prev,
+        provider=provider,
+        compute_generation=gen,
+        checkpoint_restored=restored,
+    )
 
 
 def parse_sse_error(data: str, request_id: str | None) -> dict[str, Any]:

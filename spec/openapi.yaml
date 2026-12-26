@@ -66,6 +66,7 @@ tags:
   - name: sandboxes
   - name: exec
   - name: files
+  - name: volumes
   - name: providers
   - name: stats
   - name: health
@@ -126,6 +127,8 @@ paths:
                 $ref: "#/components/schemas/CreateSandboxResponse"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "502": { $ref: "#/components/responses/ProviderError" }
         "503": { $ref: "#/components/responses/NoCandidates" }
         "504": { $ref: "#/components/responses/Timeout" }
@@ -232,6 +235,67 @@ paths:
         "502": { $ref: "#/components/responses/ProviderError" }
         "504": { $ref: "#/components/responses/Timeout" }
 
+  /v1/sandboxes/{id}/migrate:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    post:
+      tags: [sandboxes]
+      operationId: migrateSandbox
+      summary: Live-migrate a portable sandbox to another provider
+      description: |
+        Flushes and detaches mounted volumes on the current compute incarnation,
+        advances lease epochs after revoking old mount tokens, boots a new
+        incarnation on another eligible provider, and atomically swaps the
+        active incarnation.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MigrateSandboxRequest" }
+      responses:
+        "200":
+          description: Migrated sandbox and routing summary.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MigrateSandboxResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/NoCandidates" }
+        "504": { $ref: "#/components/responses/Timeout" }
+
+  /v1/sandboxes/{id}/recover:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    post:
+      tags: [sandboxes]
+      operationId: recoverSandbox
+      summary: Recover a stopped or lost portable sandbox onto fresh compute
+      description: |
+        Fences any leftover mount tokens and delegations, optionally restores a
+        named checkpoint on writable mounts, boots fresh compute on an eligible
+        provider, and re-attaches the sandbox's volumes.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecoverSandboxRequest" }
+      responses:
+        "200":
+          description: Recovered sandbox and routing summary.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RecoverSandboxResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/NoCandidates" }
+        "504": { $ref: "#/components/responses/Timeout" }
+
   /v1/sandboxes/{id}/exec:
     parameters:
       - $ref: "#/components/parameters/SandboxID"
@@ -301,10 +365,12 @@ paths:
             text/event-stream:
               schema:
                 type: string
-                description: SSE stream of ExecOutputEvent, ExecExitEvent and ExecErrorEvent payloads.
+                description: SSE stream of ExecOutputEvent, ExecMigratedEvent, ExecRetryEvent, ExecExitEvent and ExecErrorEvent payloads.
               x-sse-events:
                 stdout: { $ref: "#/components/schemas/ExecOutputEvent" }
                 stderr: { $ref: "#/components/schemas/ExecOutputEvent" }
+                migrated: { $ref: "#/components/schemas/ExecMigratedEvent" }
+                retry: { $ref: "#/components/schemas/ExecRetryEvent" }
                 exit: { $ref: "#/components/schemas/ExecExitEvent" }
                 error: { $ref: "#/components/schemas/ExecErrorEvent" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -412,6 +478,226 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /v1/volumes:
+    post:
+      tags: [volumes]
+      operationId: createVolume
+      summary: Create or branch a persistent volume
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateVolumeRequest"
+      responses:
+        "201":
+          description: Volume created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Volume" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+        "500": { $ref: "#/components/responses/Internal" }
+    get:
+      tags: [volumes]
+      operationId: listVolumes
+      summary: List persistent volumes
+      parameters:
+        - name: backend
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          schema: { $ref: "#/components/schemas/VolumeState" }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+      responses:
+        "200":
+          description: Matching volumes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [volumes]
+                properties:
+                  volumes:
+                    type: array
+                    items: { $ref: "#/components/schemas/Volume" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/volumes/{id}:
+    parameters:
+      - $ref: "#/components/parameters/VolumeID"
+    get:
+      tags: [volumes]
+      operationId: getVolume
+      summary: Get a volume
+      responses:
+        "200":
+          description: Volume details.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Volume" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+    delete:
+      tags: [volumes]
+      operationId: deleteVolume
+      summary: Delete a volume
+      parameters:
+        - name: force
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "204": { description: Volume deleted. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/volumes/{id}/sync:
+    parameters:
+      - $ref: "#/components/parameters/VolumeID"
+    post:
+      tags: [volumes]
+      operationId: syncVolume
+      summary: Verify and mark a volume synced
+      responses:
+        "200":
+          description: Synced volume.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Volume" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/volumes/{id}/checkpoints:
+    parameters:
+      - $ref: "#/components/parameters/VolumeID"
+    post:
+      tags: [volumes]
+      operationId: createVolumeCheckpoint
+      summary: Create a named checkpoint of a volume
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateCheckpointRequest" }
+      responses:
+        "201":
+          description: Checkpoint created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VolumeCheckpoint" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+        "500": { $ref: "#/components/responses/Internal" }
+    get:
+      tags: [volumes]
+      operationId: listVolumeCheckpoints
+      summary: List checkpoints of a volume
+      responses:
+        "200":
+          description: Volume checkpoints.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [checkpoints]
+                properties:
+                  checkpoints:
+                    type: array
+                    items: { $ref: "#/components/schemas/VolumeCheckpoint" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /v1/volumes/{id}/files:
+    parameters:
+      - $ref: "#/components/parameters/VolumeID"
+    get:
+      tags: [volumes]
+      operationId: readOrListVolumeFiles
+      summary: Read a file or list a directory inside a volume
+      parameters:
+        - name: path
+          in: query
+          description: Volume-relative file path to download. Omit to list a directory.
+          schema: { type: string }
+        - name: dir
+          in: query
+          description: Volume-relative directory path to list when `path` is omitted.
+          schema: { type: string }
+      responses:
+        "200":
+          description: File contents (`application/octet-stream`) when `path` is set, or directory listing JSON otherwise.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries:
+                    type: array
+                    items: { $ref: "#/components/schemas/VolumeFileEntry" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+        "500": { $ref: "#/components/responses/Internal" }
+    put:
+      tags: [volumes]
+      operationId: writeVolumeFile
+      summary: Write a file directly into a volume
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "204": { description: File written. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "504": { $ref: "#/components/responses/Timeout" }
+        "500": { $ref: "#/components/responses/Internal" }
+
   /v1/stats:
     get:
       tags: [stats]
@@ -475,6 +761,12 @@ components:
       required: true
       description: Druido sandbox ID.
       schema: { type: string, pattern: "^sbx_[a-z2-7]+$", example: sbx_k3j5xq2m7a4bdzr6t5ycwn3e1u }
+    VolumeID:
+      name: id
+      in: path
+      required: true
+      description: Druido volume ID.
+      schema: { type: string, pattern: "^vol_[a-z2-7]+$", example: vol_k3j5xq2m7a4bdzr6t5ycwn3e1u }
 
   responses:
     BadRequest:
@@ -560,12 +852,19 @@ components:
                 - template_unavailable
                 - provider_error
                 - no_candidates
+                - volume_not_found
+                - volume_attached
+                - volume_dirty
+                - compute_lost_recovered
+                - mount_failed
                 - internal
                 - canceled
             message:
               type: string
             class:
               $ref: "#/components/schemas/ErrorClass"
+            recovery:
+              $ref: "#/components/schemas/RecoveryDetails"
       example:
         error:
           code: sandbox_not_found
@@ -732,6 +1031,72 @@ components:
           $ref: "#/components/schemas/RoutingOptions"
         network:
           $ref: "#/components/schemas/NetworkOptions"
+        mounts:
+          type: array
+          description: Durable volumes to attach at sandbox creation.
+          items:
+            $ref: "#/components/schemas/MountRequest"
+        portability:
+          $ref: "#/components/schemas/PortabilityPolicy"
+
+    PortabilityPolicy:
+      type: object
+      properties:
+        auto_failover:
+          type: boolean
+          description: Automatically fence dead compute and provision replacement compute on another provider.
+        sync_after_exec:
+          type: boolean
+          description: Run a mount flush barrier after each successful exec and write_file call.
+        checkpoint_before_exec:
+          type: boolean
+          description: Take a pre-exec volume checkpoint for idempotent rollback and replay.
+        max_failovers:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Maximum automatic failovers (0 uses server default 3).
+
+    RecoveryDetails:
+      type: object
+      required: [recovered, provider, compute_generation, volume_dirty]
+      properties:
+        recovered: { type: boolean }
+        provider: { type: string }
+        compute_generation: { type: integer }
+        volume_dirty: { type: boolean }
+        partial_stdout: { type: string }
+        partial_stderr: { type: string }
+
+    MountMode:
+      type: string
+      enum: [rw_exclusive, ro, rw_shared]
+      default: rw_exclusive
+
+    MountRequest:
+      type: object
+      required: [volume_id]
+      properties:
+        volume_id: { type: string, example: vol_k3j5xq2m7a4bdzr6t5ycwn3e1u }
+        path:
+          type: string
+          default: /workspace
+          description: Absolute mount path inside the sandbox.
+        mode:
+          $ref: "#/components/schemas/MountMode"
+        subpath:
+          type: string
+          description: Optional volume-relative subdirectory to mount.
+
+    SandboxMount:
+      type: object
+      required: [volume_id, path, mode, lease_epoch]
+      properties:
+        volume_id: { type: string }
+        path: { type: string }
+        mode: { $ref: "#/components/schemas/MountMode" }
+        subpath: { type: string }
+        lease_epoch: { type: integer, format: int64 }
 
     NetworkOptions:
       type: object
@@ -804,13 +1169,14 @@ components:
         ended_at: { type: string, format: date-time }
         end_reason:
           type: string
-          enum: [deleted, expired, unreachable, lost]
+          enum: [deleted, expired, unreachable, lost, migrated]
           description: |
             `unreachable`: Druido could not confirm the end with the provider
             (it was removed from the configuration, or status calls kept
             failing long past the expiry); the sandbox is ended and priced as
             of its expiry. `lost`: the provider lost it before its expiry
             (see the API conventions); priced up to when Druido noticed.
+            `migrated`: replaced by a new compute incarnation on another provider.
         est_cost_usd:
           type: number
           description: |
@@ -820,6 +1186,20 @@ components:
         network:
           $ref: "#/components/schemas/SandboxNetwork"
         sizing: { $ref: "#/components/schemas/Sizing" }
+        mounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/SandboxMount"
+        compute_generation:
+          type: integer
+          minimum: 1
+          description: Current compute incarnation generation (starts at 1, increments on failover or migration).
+        failover_count:
+          type: integer
+          minimum: 0
+          description: Number of automatic failovers performed for this sandbox.
+        portability:
+          $ref: "#/components/schemas/PortabilityPolicy"
 
     Attempt:
       type: object
@@ -879,6 +1259,49 @@ components:
               type: boolean
               description: The create paid a one-off cost (e.g. image pull).
 
+    MigrateSandboxRequest:
+      type: object
+      properties:
+        providers:
+          type: array
+          items: { type: string }
+        region: { type: string }
+        strategy: { $ref: "#/components/schemas/Strategy" }
+        exclude_current:
+          type: boolean
+          default: true
+        force:
+          type: boolean
+          default: false
+
+    MigrateSandboxResponse:
+      type: object
+      required: [sandbox, routing, previous_provider, compute_generation]
+      properties:
+        sandbox: { $ref: "#/components/schemas/Sandbox" }
+        routing: { $ref: "#/components/schemas/RoutingSummary" }
+        previous_provider: { type: string }
+        compute_generation: { type: integer, minimum: 1 }
+
+    RecoverSandboxRequest:
+      type: object
+      properties:
+        providers:
+          type: array
+          items: { type: string }
+        region: { type: string }
+        strategy: { $ref: "#/components/schemas/Strategy" }
+        timeout_s: { type: integer, minimum: 1 }
+        restore_checkpoint: { type: string }
+
+    RecoverSandboxResponse:
+      type: object
+      required: [sandbox, routing, volume_dirty]
+      properties:
+        sandbox: { $ref: "#/components/schemas/Sandbox" }
+        routing: { $ref: "#/components/schemas/RoutingSummary" }
+        volume_dirty: { type: boolean }
+
     ExecRequest:
       type: object
       required: [cmd]
@@ -915,6 +1338,9 @@ components:
             `user_error`: it never counts against the provider).
         label:
           $ref: "#/components/schemas/OpLabel"
+        idempotent:
+          type: boolean
+          description: Allow rollback to the pre-exec checkpoint and transparent replay if compute dies mid-exec.
 
     ExecResult:
       type: object
@@ -936,6 +1362,9 @@ components:
         stderr_truncated:
           type: boolean
           description: Same for stderr.
+        provider: { type: string }
+        compute_generation: { type: integer, minimum: 1 }
+        recovered: { type: boolean }
 
     ExecOutputEvent:
       type: object
@@ -944,6 +1373,26 @@ components:
       properties:
         data: { type: string }
 
+    ExecMigratedEvent:
+      type: object
+      description: Payload of the `migrated` SSE event emitted when idle-loss failover succeeds before exec starts.
+      required: [previous_provider, provider, compute_generation]
+      properties:
+        previous_provider: { type: string }
+        provider: { type: string }
+        compute_generation: { type: integer, minimum: 1 }
+
+    ExecRetryEvent:
+      type: object
+      description: Payload of the `retry` SSE event emitted before replaying an idempotent exec on replacement compute.
+      required: [reason, previous_provider, provider, compute_generation, checkpoint_restored]
+      properties:
+        reason: { type: string }
+        previous_provider: { type: string }
+        provider: { type: string }
+        compute_generation: { type: integer, minimum: 1 }
+        checkpoint_restored: { type: boolean }
+
     ExecExitEvent:
       type: object
       description: Payload of the terminal `exit` SSE event.
@@ -951,6 +1400,9 @@ components:
       properties:
         exit_code: { type: integer }
         duration_ms: { type: number }
+        provider: { type: string }
+        compute_generation: { type: integer, minimum: 1 }
+        recovered: { type: boolean }
 
     ExecErrorEvent:
       description: Payload of the terminal `error` SSE event (same shape as Error).
@@ -978,6 +1430,14 @@ components:
           description: |
             With the default egress, sandboxes cannot reach the machine they
             run on, private, CGNAT or link-local ranges, or cloud metadata.
+        volume_backends:
+          type: array
+          items: { type: string }
+          description: Volume backends this provider can mount.
+        out_of_vm_volume_backends:
+          type: array
+          items: { type: string }
+          description: "Volume backends this provider can mount with `network.egress: none`."
 
     LatencySummary:
       type: object
@@ -1068,7 +1528,83 @@ components:
 
     OpType:
       type: string
-      enum: [create, exec, read_file, write_file, set_timeout, status, destroy]
+      enum:
+        - create
+        - exec
+        - read_file
+        - write_file
+        - set_timeout
+        - status
+        - destroy
+        - volume_create
+        - volume_delete
+        - volume_mount
+        - volume_sync
+        - sandbox_migrate
+        - sandbox_failover
+
+    VolumeState:
+      type: string
+      enum: [creating, ready, deleting, deleted]
+
+    Volume:
+      type: object
+      required: [id, backend, state, lease_epoch, dirty, created_at, updated_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        backend: { type: string }
+        region: { type: string }
+        credential_source:
+          type: string
+          enum: [managed, byok]
+        state: { $ref: "#/components/schemas/VolumeState" }
+        lease_epoch: { type: integer }
+        active_sandbox_id: { type: string }
+        dirty: { type: boolean }
+        last_synced_at: { type: string, format: date-time }
+        last_checkpoint: { type: string }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    CreateVolumeRequest:
+      type: object
+      properties:
+        name: { type: string, maxLength: 64 }
+        backend: { type: string }
+        region: { type: string }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+        from_volume_id: { type: string }
+        from_checkpoint: { type: string }
+
+    VolumeCheckpoint:
+      type: object
+      required: [id, volume_id, name, created_at]
+      properties:
+        id: { type: string }
+        volume_id: { type: string }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+
+    CreateCheckpointRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 64 }
+
+    VolumeFileEntry:
+      type: object
+      required: [path, is_dir, size]
+      properties:
+        path: { type: string }
+        is_dir: { type: boolean }
+        size: { type: integer }
+        mod_time: { type: string, format: date-time }
 
     GroupFields:
       type: object
