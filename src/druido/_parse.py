@@ -83,9 +83,9 @@ def _is_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
-def _opt_int(d: Mapping[str, Any], key: str) -> int | None:
+def opt_int(d: Mapping[str, Any], key: str) -> int | None:
     v = d.get(key)
-    return int(v) if v is not None else None
+    return v if _is_int(v) else None
 
 
 def seconds_to_timeout_s(timeout: int | float, name: str = "timeout") -> int:
@@ -428,7 +428,7 @@ def _parse_portability_policy(raw: Mapping[str, Any]) -> PortabilityPolicy:
         checkpoint_before_exec=bool(raw["checkpoint_before_exec"])
         if raw.get("checkpoint_before_exec") is not None
         else None,
-        max_failovers=_opt_int(raw, "max_failovers"),
+        max_failovers=opt_int(raw, "max_failovers"),
     )
 
 
@@ -468,8 +468,8 @@ def parse_sandbox_info(raw: Mapping[str, Any]) -> SandboxInfo:
         mounts=[
             _parse_sandbox_mount(m) for m in (raw.get("mounts") or []) if isinstance(m, Mapping)
         ],
-        compute_generation=_opt_int(raw, "compute_generation"),
-        failover_count=_opt_int(raw, "failover_count"),
+        compute_generation=opt_int(raw, "compute_generation"),
+        failover_count=opt_int(raw, "failover_count"),
         portability=_parse_portability_policy(port_raw) if isinstance(port_raw, Mapping) else None,
     )
 
@@ -553,7 +553,7 @@ def parse_exec_result(raw: Mapping[str, Any]) -> ExecResult:
         stdout_truncated=bool(raw.get("stdout_truncated", False)),
         stderr_truncated=bool(raw.get("stderr_truncated", False)),
         provider=_opt_str(raw, "provider"),
-        compute_generation=_opt_int(raw, "compute_generation"),
+        compute_generation=opt_int(raw, "compute_generation"),
         recovered=bool(raw.get("recovered", False)),
     )
 
@@ -964,7 +964,7 @@ def build_create_volume_body(
 
 
 def validate_checkpoint_name(name: str) -> str:
-    if not isinstance(name, str) or not name or len(name) > 64:
+    if not isinstance(name, str) or not name.strip() or len(name) > 64:
         raise InvalidArgumentError(
             "name must be a non-empty string of at most 64 characters",
             code="invalid_argument",

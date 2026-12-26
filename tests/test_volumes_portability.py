@@ -322,6 +322,8 @@ def test_volume_and_portability_validation() -> None:
         with pytest.raises(InvalidArgumentError):
             client.volumes.create_checkpoint("vol_1", "")
         with pytest.raises(InvalidArgumentError):
+            client.volumes.create_checkpoint("vol_1", "   ")
+        with pytest.raises(InvalidArgumentError):
             client.volumes.list(limit=True)
         with pytest.raises(InvalidArgumentError):
             client.volumes.list(state="bogus")  # type: ignore[arg-type]
@@ -448,6 +450,7 @@ def test_create_with_mounts_portability_migrate_recover_and_fail_closed_egress()
                 max_failovers=5,
             ),
         ) as sb:
+            assert sb.compute_generation == 1
             assert seen_bodies["create"]["mounts"] == [
                 {"volume_id": "vol_abc123", "path": "/workspace", "mode": "rw_exclusive"}
             ]
@@ -469,6 +472,7 @@ def test_create_with_mounts_portability_migrate_recover_and_fail_closed_egress()
             assert migrated.compute_generation == 2
             assert sb.provider == "daytona"
             assert sb.region == "us-west-2"
+            assert sb.compute_generation == 2
             assert seen_bodies["migrate"] == {
                 "providers": ["daytona"],
                 "region": "us-west-2",
@@ -488,6 +492,7 @@ def test_create_with_mounts_portability_migrate_recover_and_fail_closed_egress()
             assert recovered.volume_dirty is True
             assert sb.provider == "modal"
             assert sb.region == "us-central-1"
+            assert sb.compute_generation == 3
             assert seen_bodies["recover"] == {
                 "strategy": "reliable",
                 "timeout_s": 121,
@@ -543,6 +548,7 @@ def test_sync_exec_idempotent_sse_migrated_retry_and_recovery_error() -> None:
 
     with Druido(api_key="drd_test", transport=httpx.MockTransport(handler)) as client:
         sb = client.sandboxes.connect("sbx_abc123")
+        assert sb.compute_generation == 1
         migrated_evs: list[ExecMigratedEvent] = []
         retry_evs: list[ExecRetryEvent] = []
         chunks: list[str] = []
@@ -575,6 +581,7 @@ def test_sync_exec_idempotent_sse_migrated_retry_and_recovery_error() -> None:
         assert res.compute_generation == 3
         assert res.recovered is True
         assert sb.provider == "modal"
+        assert sb.compute_generation == 3
 
         with pytest.raises(CommandExitError) as exit_exc:
             sb.exec("run-job", on_migrated=lambda _ev: None, check=True)
@@ -646,13 +653,16 @@ async def test_async_migrate_recover_and_unwrapped_retry_callback_error() -> Non
 
     async with AsyncDruido(api_key="drd_test", transport=httpx.MockTransport(handler)) as client:
         sb = await client.sandboxes.connect("sbx_abc123")
+        assert sb.compute_generation == 1
         mig = await sb.migrate()
         assert mig.previous_provider == "e2b"
         assert sb.provider == "daytona"
+        assert sb.compute_generation == 2
 
         rec = await sb.recover(timeout=60)
         assert rec.volume_dirty is False
         assert sb.provider == "vercel"
+        assert sb.compute_generation == 3
 
         with pytest.raises(AsyncBoom, match="async retry boom"):
             await sb.exec("cmd", idempotent=True, on_retry=on_retry_boom)

@@ -73,6 +73,7 @@ from ._parse import (
     coerce_portability,
     coerce_routing,
     format_rfc3339,
+    opt_int,
     parse_exec_result,
     parse_health_status,
     parse_migrate_result,
@@ -258,11 +259,13 @@ class Sandbox:
         region: str | None,
         routing: RoutingInfo | None,
         http: SyncHttpClient,
+        compute_generation: int | None = None,
     ) -> None:
         self.id = sandbox_id
         self.provider = provider
         self.region = region
         self.routing = routing
+        self.compute_generation = compute_generation
         self._http = http
         self.files = SandboxFiles(sandbox_id, http)
 
@@ -347,6 +350,8 @@ class Sandbox:
 
         if result.provider:
             self.provider = result.provider
+        if result.compute_generation is not None:
+            self.compute_generation = result.compute_generation
         if check and result.exit_code != 0:
             raise CommandExitError(result)
         return result
@@ -407,11 +412,13 @@ class Sandbox:
                         migrated = parse_sse_migrated(data, request_id)
                         if migrated.provider:
                             self.provider = migrated.provider
+                        self.compute_generation = migrated.compute_generation
                         _invoke_sync_cb(on_migrated, migrated)
                     elif event == "retry":
                         retry = parse_sse_retry(data, request_id)
                         if retry.provider:
                             self.provider = retry.provider
+                        self.compute_generation = retry.compute_generation
                         # Server flushes dead-attempt output before emitting retry; reset so ExecResult reflects the replay.
                         stdout_parts.clear()
                         stderr_parts.clear()
@@ -479,6 +486,7 @@ class Sandbox:
         result = parse_migrate_result(raw)
         self.provider = result.sandbox.provider
         self.region = result.sandbox.region
+        self.compute_generation = result.compute_generation
         return result
 
     def recover(
@@ -510,6 +518,7 @@ class Sandbox:
         result = parse_recover_result(raw)
         self.provider = result.sandbox.provider
         self.region = result.sandbox.region
+        self.compute_generation = result.sandbox.compute_generation
         return result
 
     def get_info(self, *, request_timeout: float | None = None) -> SandboxInfo:
@@ -643,6 +652,7 @@ class Sandboxes:
             region=region if isinstance(region, str) and region else None,
             routing=parse_routing_info(raw),
             http=self._http,
+            compute_generation=opt_int(raw, "compute_generation"),
         )
 
     def connect(
@@ -670,6 +680,7 @@ class Sandboxes:
             region=info.region,
             routing=None,
             http=self._http,
+            compute_generation=info.compute_generation,
         )
 
     def get(
