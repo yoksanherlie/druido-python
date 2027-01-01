@@ -37,7 +37,6 @@ from ._errors import (
     SandboxNotFoundError,
     StreamError,
     VolumeAttachedError,
-    VolumeDirtyError,
     VolumeNotFoundError,
 )
 from ._models import (
@@ -221,7 +220,6 @@ __all__ = [
     "Volume",
     "VolumeAttachedError",
     "VolumeCheckpoint",
-    "VolumeDirtyError",
     "VolumeFileEntry",
     "VolumeNotFoundError",
     "VolumeState",

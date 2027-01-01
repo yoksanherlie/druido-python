@@ -8,12 +8,12 @@ from typing import Any
 import httpx
 
 from ._config import ClientConfig
-from ._errors import DruidoError
 from ._http import (
     _REQUEST_ID_HEADER,
     _RETRYABLE_TRANSPORT_ERRORS,
     build_httpx_timeout,
     compute_backoff,
+    decode_json_response,
     error_from_response,
     resolve_call_timeout,
     translate_httpx_error,
@@ -117,41 +117,45 @@ class AsyncHttpClient:
         json_body: Any = None,
         timeout: float | None = None,
         default_timeout: float | None = None,
-        read_timeout: float | None = None,
-        use_custom_read: bool = False,
         retry: bool = False,
         include_auth: bool = True,
     ) -> Any:
         base_default = self.config.request_timeout if default_timeout is None else default_timeout
         eff = resolve_call_timeout(timeout, base_default)
-        httpx_timeout = build_httpx_timeout(
-            eff,
-            read_timeout=read_timeout,
-            use_custom_read=use_custom_read,
-        )
         resp = await self._send_with_retries(
             method,
             path,
             params=params,
             json_body=json_body,
             content_type="application/json" if json_body is not None else None,
-            timeout=httpx_timeout,
-            timeout_hint=read_timeout if use_custom_read else eff,
+            timeout=build_httpx_timeout(eff),
+            timeout_hint=eff,
             retry=retry,
             include_auth=include_auth,
         )
-        if not resp.content:
-            return None
-        try:
-            return resp.json()
-        except ValueError as exc:
-            request_id = resp.headers.get(_REQUEST_ID_HEADER) or None
-            raise DruidoError(
-                f"invalid JSON response from server: {resp.text[:200]}",
-                code="internal",
-                status_code=resp.status_code,
-                request_id=request_id,
-            ) from exc
+        return decode_json_response(resp)
+
+    async def json_with_request_id(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any,
+        timeout: float | None = None,
+        read_timeout: float | None = None,
+    ) -> tuple[Any, str | None]:
+        eff = resolve_call_timeout(timeout, self.config.request_timeout)
+        httpx_timeout = build_httpx_timeout(eff, read_timeout=read_timeout, use_custom_read=True)
+        resp = await self._send_with_retries(
+            method,
+            path,
+            json_body=json_body,
+            content_type="application/json",
+            timeout=httpx_timeout,
+            timeout_hint=read_timeout,
+            retry=False,
+        )
+        return decode_json_response(resp), resp.headers.get(_REQUEST_ID_HEADER) or None
 
     async def read_bytes(
         self,
@@ -184,7 +188,6 @@ class AsyncHttpClient:
         content: bytes | Iterable[bytes] | AsyncIterable[bytes] | None = None,
         content_type: str | None = None,
         timeout: float | None = None,
-        retry: bool = False,
     ) -> None:
         eff = resolve_call_timeout(timeout, self.config.request_timeout)
         await self._send_with_retries(
@@ -195,7 +198,7 @@ class AsyncHttpClient:
             content_type=content_type,
             timeout=build_httpx_timeout(eff),
             timeout_hint=eff,
-            retry=retry,
+            retry=False,
         )
 
     @asynccontextmanager

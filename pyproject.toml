@@ -34,7 +34,6 @@ Issues = "https://github.com/yoksanherlie/druido-python/issues"
 
 [dependency-groups]
 dev = [
-  "build>=1.2.2",
   "mypy>=1.14.0",
   "pytest>=8.3.0",
   "pytest-asyncio>=0.24.0",

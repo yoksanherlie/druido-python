@@ -20,7 +20,6 @@ from druido import (
     SandboxFileNotFoundError,
     SandboxNotFoundError,
     VolumeAttachedError,
-    VolumeDirtyError,
     VolumeNotFoundError,
 )
 from druido._errors import error_from_envelope
@@ -38,7 +37,6 @@ from druido._errors import error_from_envelope
         ("volume_not_found", VolumeNotFoundError),
         ("conflict", ConflictError),
         ("volume_attached", VolumeAttachedError),
-        ("volume_dirty", VolumeDirtyError),
         ("compute_lost_recovered", ComputeLostRecoveredError),
         ("timeout", DruidoTimeoutError),
         ("command_timeout", CommandTimeoutError),
@@ -69,7 +67,6 @@ def test_subclasses_inheritance() -> None:
     assert issubclass(SandboxNotFoundError, NotFoundError)
     assert issubclass(VolumeNotFoundError, NotFoundError)
     assert issubclass(VolumeAttachedError, ConflictError)
-    assert issubclass(VolumeDirtyError, ConflictError)
     assert issubclass(ComputeLostRecoveredError, ConflictError)
     assert issubclass(MountFailedError, ProviderError)
     assert issubclass(CommandTimeoutError, DruidoTimeoutError)

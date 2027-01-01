@@ -14,7 +14,6 @@ def test_basic_events_and_comments() -> None:
         SSEEvent(event="stdout", data='{"data":"hello\\n"}'),
         SSEEvent(event="exit", data='{"exit_code":0,"duration_ms":12.5}'),
     ]
-    assert p.end() == []
 
 
 def test_split_utf8_and_crlf_across_chunks() -> None:
@@ -27,7 +26,6 @@ def test_split_utf8_and_crlf_across_chunks() -> None:
     collected: list[SSEEvent] = []
     for i in range(len(raw)):
         collected.extend(p.push(raw[i : i + 1]))
-    collected.extend(p.end())
 
     assert collected == [
         SSEEvent(event="stdout", data='{"data":"héllo 👋"}'),
@@ -38,7 +36,7 @@ def test_split_utf8_and_crlf_across_chunks() -> None:
 def test_unterminated_trailing_event_is_discarded() -> None:
     p = SSEParser()
     assert p.push(b'event: stdout\ndata: {"data":"partial"}\n') == []
-    assert p.end() == []
+    assert p.push(b'data: {"data":"no-newline"}') == []
 
 
 def test_event_without_data_is_ignored() -> None:

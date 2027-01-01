@@ -164,7 +164,6 @@ Every error inherits from `DruidoError` and carries `code`, `error_class`, `stat
   - `VolumeNotFoundError` (`volume_not_found`)
 - `ConflictError` (`conflict` / 409 — sandbox is stopped)
   - `VolumeAttachedError` (`volume_attached` — volume attached to a running sandbox)
-  - `VolumeDirtyError` (`volume_dirty` — volume has unverified writes after unclean loss)
   - `ComputeLostRecoveredError` (`compute_lost_recovered` — carries parsed `.recovery: RecoveryDetails | None`)
 - `DruidoTimeoutError` (`timeout`, `request_timeout` / 504)
   - `CommandTimeoutError` (`command_timeout` — command exceeded its `timeout`)

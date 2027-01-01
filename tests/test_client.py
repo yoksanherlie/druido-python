@@ -234,6 +234,7 @@ def test_exec_json_check_false_default_and_check_true() -> None:
                     "duration_ms": 15.0,
                     "stdout_truncated": True,
                 },
+                headers={"X-Request-Id": "req_json_exit"},
             )
         raise AssertionError(f"unexpected {req.method} {req.url}")
 
@@ -255,12 +256,13 @@ def test_exec_json_check_false_default_and_check_true() -> None:
             "label": "step-1",
         }
 
-        # check=True raises CommandExitError carrying all result fields.
+        # check=True raises CommandExitError carrying all result fields and request_id.
         with pytest.raises(CommandExitError) as exc_info:
             sb.exec("exit 3", timeout=0, check=True)
         assert exc_info.value.exit_code == 3
         assert exc_info.value.stdout == "partial\n"
         assert exc_info.value.stdout_truncated is True
+        assert exc_info.value.request_id == "req_json_exit"
         assert seen_bodies[1]["timeout_ms"] == 86_400_000
 
 
@@ -271,6 +273,10 @@ def test_exec_sse_streaming_and_callback_exception_propagation() -> None:
         b'event: stderr\ndata: {"data":"warn\\n"}\n\n'
         b'event: stdout\ndata: {"data":"world\\n"}\n\n'
         b'event: exit\ndata: {"exit_code":0,"duration_ms":21.5}\n\n'
+    )
+    sse_nonzero = (
+        b'event: stdout\ndata: {"data":"oops\\n"}\n\n'
+        b'event: exit\ndata: {"exit_code":5,"duration_ms":9.0}\n\n'
     )
     sse_err = (
         b"event: error\n"
@@ -284,7 +290,12 @@ def test_exec_sse_streaming_and_callback_exception_propagation() -> None:
             return httpx.Response(201, json=_create_payload())
         if req.url.path == "/v1/sandboxes/sbx_abc123/exec":
             assert req.headers["Accept"] == "text/event-stream"
-            body = {"ok": sse_ok, "err": sse_err, "trunc": sse_truncated}[mode["val"]]
+            body = {
+                "ok": sse_ok,
+                "nonzero": sse_nonzero,
+                "err": sse_err,
+                "trunc": sse_truncated,
+            }[mode["val"]]
             return httpx.Response(
                 200,
                 content=body,
@@ -304,7 +315,16 @@ def test_exec_sse_streaming_and_callback_exception_propagation() -> None:
         assert res.stderr == "warn\n"
         assert res.exit_code == 0
 
+        # Non-zero SSE exit with check=True populates CommandExitError.request_id.
+        mode["val"] = "nonzero"
+        with pytest.raises(CommandExitError) as sse_exit_err:
+            sb.exec("exit 5", on_stdout=out.append, check=True)
+        assert sse_exit_err.value.exit_code == 5
+        assert sse_exit_err.value.request_id == "req_sse"
+
         # User callback error propagates unwrapped.
+        mode["val"] = "ok"
+
         class BoomError(RuntimeError):
             pass
 

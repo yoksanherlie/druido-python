@@ -58,13 +58,9 @@ def resolve_call_timeout(
 
 
 def translate_httpx_error(err: Exception, timeout: float | None) -> DruidoError:
-    if isinstance(err, DruidoError):
-        return err
     if isinstance(err, httpx.TimeoutException):
         label = f"{timeout:g}s" if timeout is not None else "deadline"
         return DruidoTimeoutError(f"request timed out after {label}", code="request_timeout")
-    if isinstance(err, httpx.HTTPError):
-        return APIConnectionError(f"network error: {err}", code="network_error")
     return APIConnectionError(f"network error: {err}", code="network_error")
 
 
@@ -93,7 +89,22 @@ def error_from_response(response: httpx.Response) -> DruidoError:
     )
 
 
-def parse_sse_json_object(data: str, request_id: str | None) -> dict[str, Any]:
+def decode_json_response(resp: httpx.Response) -> Any:
+    if not resp.content:
+        return None
+    try:
+        return resp.json()
+    except ValueError as exc:
+        request_id = resp.headers.get(_REQUEST_ID_HEADER) or None
+        raise DruidoError(
+            f"invalid JSON response from server: {resp.text[:200]}",
+            code="internal",
+            status_code=resp.status_code,
+            request_id=request_id,
+        ) from exc
+
+
+def _parse_sse_json_object(data: str, request_id: str | None) -> dict[str, Any]:
     try:
         parsed = json.loads(data)
     except ValueError as exc:
@@ -112,7 +123,7 @@ def parse_sse_json_object(data: str, request_id: str | None) -> dict[str, Any]:
 
 
 def parse_sse_output(data: str, request_id: str | None) -> str:
-    obj = parse_sse_json_object(data, request_id)
+    obj = _parse_sse_json_object(data, request_id)
     val = obj.get("data")
     if not isinstance(val, str):
         raise StreamError(
@@ -130,7 +141,7 @@ def parse_sse_exit(
     stdout: str = "",
     stderr: str = "",
 ) -> ExecResult:
-    obj = parse_sse_json_object(data, request_id)
+    obj = _parse_sse_json_object(data, request_id)
     exit_code = obj.get("exit_code")
     duration_ms = obj.get("duration_ms")
     if (
@@ -171,7 +182,7 @@ def parse_sse_exit(
 
 
 def parse_sse_migrated(data: str, request_id: str | None) -> ExecMigratedEvent:
-    obj = parse_sse_json_object(data, request_id)
+    obj = _parse_sse_json_object(data, request_id)
     prev = obj.get("previous_provider")
     provider = obj.get("provider")
     gen = obj.get("compute_generation")
@@ -194,7 +205,7 @@ def parse_sse_migrated(data: str, request_id: str | None) -> ExecMigratedEvent:
 
 
 def parse_sse_retry(data: str, request_id: str | None) -> ExecRetryEvent:
-    obj = parse_sse_json_object(data, request_id)
+    obj = _parse_sse_json_object(data, request_id)
     reason = obj.get("reason")
     prev = obj.get("previous_provider")
     provider = obj.get("provider")
@@ -223,7 +234,7 @@ def parse_sse_retry(data: str, request_id: str | None) -> ExecRetryEvent:
 
 
 def parse_sse_error(data: str, request_id: str | None) -> dict[str, Any]:
-    obj = parse_sse_json_object(data, request_id)
+    obj = _parse_sse_json_object(data, request_id)
     if not isinstance(obj.get("error"), dict):
         raise StreamError(
             f"malformed error event from server: {data[:200]}",
@@ -330,41 +341,45 @@ class SyncHttpClient:
         json_body: Any = None,
         timeout: float | None = None,
         default_timeout: float | None = None,
-        read_timeout: float | None = None,
-        use_custom_read: bool = False,
         retry: bool = False,
         include_auth: bool = True,
     ) -> Any:
         base_default = self.config.request_timeout if default_timeout is None else default_timeout
         eff = resolve_call_timeout(timeout, base_default)
-        httpx_timeout = build_httpx_timeout(
-            eff,
-            read_timeout=read_timeout,
-            use_custom_read=use_custom_read,
-        )
         resp = self._send_with_retries(
             method,
             path,
             params=params,
             json_body=json_body,
             content_type="application/json" if json_body is not None else None,
-            timeout=httpx_timeout,
-            timeout_hint=read_timeout if use_custom_read else eff,
+            timeout=build_httpx_timeout(eff),
+            timeout_hint=eff,
             retry=retry,
             include_auth=include_auth,
         )
-        if not resp.content:
-            return None
-        try:
-            return resp.json()
-        except ValueError as exc:
-            request_id = resp.headers.get(_REQUEST_ID_HEADER) or None
-            raise DruidoError(
-                f"invalid JSON response from server: {resp.text[:200]}",
-                code="internal",
-                status_code=resp.status_code,
-                request_id=request_id,
-            ) from exc
+        return decode_json_response(resp)
+
+    def json_with_request_id(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any,
+        timeout: float | None = None,
+        read_timeout: float | None = None,
+    ) -> tuple[Any, str | None]:
+        eff = resolve_call_timeout(timeout, self.config.request_timeout)
+        httpx_timeout = build_httpx_timeout(eff, read_timeout=read_timeout, use_custom_read=True)
+        resp = self._send_with_retries(
+            method,
+            path,
+            json_body=json_body,
+            content_type="application/json",
+            timeout=httpx_timeout,
+            timeout_hint=read_timeout,
+            retry=False,
+        )
+        return decode_json_response(resp), resp.headers.get(_REQUEST_ID_HEADER) or None
 
     def read_bytes(
         self,
@@ -397,7 +412,6 @@ class SyncHttpClient:
         content: bytes | Iterable[bytes] | None = None,
         content_type: str | None = None,
         timeout: float | None = None,
-        retry: bool = False,
     ) -> None:
         eff = resolve_call_timeout(timeout, self.config.request_timeout)
         self._send_with_retries(
@@ -408,7 +422,7 @@ class SyncHttpClient:
             content_type=content_type,
             timeout=build_httpx_timeout(eff),
             timeout_hint=eff,
-            retry=retry,
+            retry=False,
         )
 
     @contextmanager

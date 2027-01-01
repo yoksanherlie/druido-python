@@ -348,13 +348,11 @@ def test_volume_and_portability_validation() -> None:
 def test_volume_retry_safety_get_only() -> None:
     attempts = 0
 
-    def flaky(req: httpx.Request) -> httpx.Response:
+    def flaky(_req: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise httpx.ConnectError("transient")
-        if req.method == "GET":
-            return httpx.Response(200, json=_volume_payload())
         return httpx.Response(200, json=_volume_payload())
 
     with Druido(

@@ -58,10 +58,6 @@ class VolumeAttachedError(ConflictError):
     """Volume is still attached to a running sandbox (HTTP 409 ``volume_attached``)."""
 
 
-class VolumeDirtyError(ConflictError):
-    """Volume has unverified writes after an unclean compute loss (HTTP 409 ``volume_dirty``)."""
-
-
 class ComputeLostRecoveredError(ConflictError):
     """Compute died mid-exec and was recovered onto fresh compute (HTTP 409 ``compute_lost_recovered``)."""
 
@@ -149,7 +145,6 @@ SERVER_ERROR_CODE_MAP: dict[ServerErrorCode, type[DruidoError] | None] = {
     "volume_not_found": VolumeNotFoundError,
     "conflict": ConflictError,
     "volume_attached": VolumeAttachedError,
-    "volume_dirty": VolumeDirtyError,
     "compute_lost_recovered": ComputeLostRecoveredError,
     "timeout": DruidoTimeoutError,
     "command_timeout": CommandTimeoutError,

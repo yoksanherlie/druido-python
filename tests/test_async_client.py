@@ -64,12 +64,22 @@ async def test_async_full_lifecycle_streaming_and_files() -> None:
                 headers={"Content-Type": "application/octet-stream"},
             )
         if req.method == "POST" and req.url.path == "/v1/sandboxes/sbx_async1/exec":
-            sse = (
-                b'event: stdout\ndata: {"data":"async "}\n\n'
-                b'event: stdout\ndata: {"data":"ok\\n"}\n\n'
-                b'event: exit\ndata: {"exit_code":2,"duration_ms":5.0}\n\n'
+            if req.headers.get("accept") == "text/event-stream":
+                sse = (
+                    b'event: stdout\ndata: {"data":"async "}\n\n'
+                    b'event: stdout\ndata: {"data":"ok\\n"}\n\n'
+                    b'event: exit\ndata: {"exit_code":2,"duration_ms":5.0}\n\n'
+                )
+                return httpx.Response(
+                    200,
+                    content=sse,
+                    headers={"Content-Type": "text/event-stream", "X-Request-Id": "req_async_sse"},
+                )
+            return httpx.Response(
+                200,
+                json={"stdout": "", "stderr": "boom\n", "exit_code": 4, "duration_ms": 3.0},
+                headers={"X-Request-Id": "req_async_json"},
             )
-            return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
         if req.method == "DELETE" and req.url.path == "/v1/sandboxes/sbx_async1":
             deleted.append(req.url.path)
             return httpx.Response(204)
@@ -108,6 +118,12 @@ async def test_async_full_lifecycle_streaming_and_files() -> None:
             with pytest.raises(CommandExitError) as exc_info:
                 await sb.exec("cmd", on_stdout=seen.append, check=True)
             assert exc_info.value.exit_code == 2
+            assert exc_info.value.request_id == "req_async_sse"
+
+            with pytest.raises(CommandExitError) as json_exc:
+                await sb.exec("cmd", check=True)
+            assert json_exc.value.exit_code == 4
+            assert json_exc.value.request_id == "req_async_json"
 
     assert deleted == ["/v1/sandboxes/sbx_async1"]
 

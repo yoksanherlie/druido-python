@@ -62,10 +62,10 @@ from ._models import (
     VolumeState,
 )
 
-MAX_EXEC_TIMEOUT_S = 24 * 60 * 60
-NO_LIMIT_EXEC_TIMEOUT_MS = MAX_EXEC_TIMEOUT_S * 1000
-MAX_WINDOW_S = 31_622_400
-MAX_FAILOVERS = 100
+_MAX_EXEC_TIMEOUT_S = 24 * 60 * 60
+_NO_LIMIT_EXEC_TIMEOUT_MS = _MAX_EXEC_TIMEOUT_S * 1000
+_MAX_WINDOW_S = 31_622_400
+_MAX_FAILOVERS = 100
 
 _VALID_STRATEGIES: frozenset[str] = frozenset({"priority", "cheapest", "fastest", "reliable"})
 _VALID_SIZE_FITS: frozenset[str] = frozenset({"demote", "strict", "off"})
@@ -88,30 +88,30 @@ def opt_int(d: Mapping[str, Any], key: str) -> int | None:
     return v if _is_int(v) else None
 
 
-def seconds_to_timeout_s(timeout: int | float, name: str = "timeout") -> int:
+def seconds_to_timeout_s(timeout: int | float) -> int:
     """Convert a positive timeout in seconds to whole integer seconds (rounded up)."""
     if not _is_number(timeout) or not math.isfinite(timeout) or timeout <= 0:
         raise InvalidArgumentError(
-            f"{name} must be a positive number of seconds",
+            "timeout must be a positive number of seconds",
             code="invalid_argument",
         )
     return math.ceil(timeout)
 
 
-def seconds_to_exec_timeout_ms(timeout: int | float, name: str = "timeout") -> int:
+def _seconds_to_exec_timeout_ms(timeout: int | float) -> int:
     """Convert a non-negative command timeout in seconds to wire ``timeout_ms``."""
     if not _is_number(timeout) or not math.isfinite(timeout) or timeout < 0:
         raise InvalidArgumentError(
-            f"{name} must be a non-negative number of seconds",
+            "timeout must be a non-negative number of seconds",
             code="invalid_argument",
         )
-    if timeout > MAX_EXEC_TIMEOUT_S:
+    if timeout > _MAX_EXEC_TIMEOUT_S:
         raise InvalidArgumentError(
-            f"{name} must be at most {MAX_EXEC_TIMEOUT_S} seconds (24 hours)",
+            f"timeout must be at most {_MAX_EXEC_TIMEOUT_S} seconds (24 hours)",
             code="invalid_argument",
         )
     if timeout == 0:
-        return NO_LIMIT_EXEC_TIMEOUT_MS
+        return _NO_LIMIT_EXEC_TIMEOUT_MS
     return max(1, math.ceil(timeout * 1000))
 
 
@@ -132,26 +132,26 @@ def normalize_request_timeout(
     return float(timeout)
 
 
-def validate_window_s(window: int, name: str = "window") -> int:
+def validate_window_s(window: int) -> int:
     """Validate a provider stats window in seconds."""
-    if not _is_int(window) or window < 1 or window > MAX_WINDOW_S:
+    if not _is_int(window) or window < 1 or window > _MAX_WINDOW_S:
         raise InvalidArgumentError(
-            f"{name} must be an integer between 1 and {MAX_WINDOW_S} seconds",
+            f"window must be an integer between 1 and {_MAX_WINDOW_S} seconds",
             code="invalid_argument",
         )
     return window
 
 
-def validate_limit(limit: int, name: str = "limit") -> int:
+def validate_limit(limit: int) -> int:
     if not _is_int(limit) or limit < 1 or limit > 1000:
         raise InvalidArgumentError(
-            f"{name} must be an integer between 1 and 1000",
+            "limit must be an integer between 1 and 1000",
             code="invalid_argument",
         )
     return limit
 
 
-def validate_shell(shell: str) -> CommandShell:
+def _validate_shell(shell: str) -> CommandShell:
     if shell not in _VALID_SHELLS:
         raise InvalidArgumentError(
             f"shell must be one of 'auto', 'sh', or 'bash', got {shell!r}",
@@ -288,10 +288,12 @@ def coerce_portability(
                 code="invalid_argument",
             )
     if out.max_failovers is not None and (
-        not _is_int(out.max_failovers) or out.max_failovers < 0 or out.max_failovers > MAX_FAILOVERS
+        not _is_int(out.max_failovers)
+        or out.max_failovers < 0
+        or out.max_failovers > _MAX_FAILOVERS
     ):
         raise InvalidArgumentError(
-            f"portability.max_failovers must be an integer between 0 and {MAX_FAILOVERS}",
+            f"portability.max_failovers must be an integer between 0 and {_MAX_FAILOVERS}",
             code="invalid_argument",
         )
     return out
@@ -372,7 +374,7 @@ def format_rfc3339(value: datetime | str) -> str:
     return dt.isoformat().replace("+00:00", "Z")
 
 
-def parse_rfc3339(value: str) -> datetime:
+def _parse_rfc3339(value: str) -> datetime:
     text = value[:-1] + "+00:00" if value.endswith("Z") else value
     dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
@@ -385,7 +387,7 @@ def _opt_str(d: Mapping[str, Any], key: str) -> str | None:
     return v if isinstance(v, str) and v != "" else None
 
 
-def parse_sizing(raw: Mapping[str, Any]) -> Sizing:
+def _parse_sizing(raw: Mapping[str, Any]) -> Sizing:
     req_raw = raw.get("requested")
     req_map: Mapping[str, Any] = req_raw if isinstance(req_raw, Mapping) else {}
     eff = raw["effective"]
@@ -400,7 +402,7 @@ def parse_sizing(raw: Mapping[str, Any]) -> Sizing:
     )
 
 
-def parse_candidate_sizing(raw: Mapping[str, Any]) -> CandidateSizing:
+def _parse_candidate_sizing(raw: Mapping[str, Any]) -> CandidateSizing:
     eff = raw["effective"]
     return CandidateSizing(
         effective=Size(cpu=int(eff["cpu"]), memory_mb=int(eff["memory_mb"])),
@@ -455,16 +457,16 @@ def parse_sandbox_info(raw: Mapping[str, Any]) -> SandboxInfo:
         workload_type=str(raw["workload_type"]),
         metadata=dict(raw.get("metadata") or {}),
         strategy=cast(RoutingStrategy, raw["strategy"]),
-        created_at=parse_rfc3339(str(raw["created_at"])),
-        updated_at=parse_rfc3339(str(raw["updated_at"])),
-        expires_at=parse_rfc3339(str(raw["expires_at"])),
+        created_at=_parse_rfc3339(str(raw["created_at"])),
+        updated_at=_parse_rfc3339(str(raw["updated_at"])),
+        expires_at=_parse_rfc3339(str(raw["expires_at"])),
         network=SandboxNetwork(egress=egress),
         region=_opt_str(raw, "region"),
         routing_decision_id=_opt_str(raw, "routing_decision_id"),
-        ended_at=parse_rfc3339(ended_raw) if ended_raw is not None else None,
+        ended_at=_parse_rfc3339(ended_raw) if ended_raw is not None else None,
         end_reason=cast(EndReason, end_reason_raw) if end_reason_raw is not None else None,
         est_cost_usd=float(est_cost) if est_cost is not None else None,
-        sizing=parse_sizing(sizing_raw) if isinstance(sizing_raw, Mapping) else None,
+        sizing=_parse_sizing(sizing_raw) if isinstance(sizing_raw, Mapping) else None,
         mounts=[
             _parse_sandbox_mount(m) for m in (raw.get("mounts") or []) if isinstance(m, Mapping)
         ],
@@ -484,7 +486,7 @@ def _parse_routing_summary(r: Mapping[str, Any]) -> RoutingSummary:
                 score=float(c["score"]),
                 region=_opt_str(c, "region"),
                 reason=_opt_str(c, "reason"),
-                sizing=parse_candidate_sizing(c_sizing) if isinstance(c_sizing, Mapping) else None,
+                sizing=_parse_candidate_sizing(c_sizing) if isinstance(c_sizing, Mapping) else None,
             )
         )
     attempts: list[RoutingAttempt] = []
@@ -523,7 +525,7 @@ def parse_routing_info(raw_response: Mapping[str, Any]) -> RoutingInfo:
         router_overhead_ms=summary.router_overhead_ms,
         cold=bool(raw_response["cold"]),
         region=_opt_str(raw_response, "region"),
-        sizing=parse_sizing(sizing_raw) if isinstance(sizing_raw, Mapping) else None,
+        sizing=_parse_sizing(sizing_raw) if isinstance(sizing_raw, Mapping) else None,
     )
 
 
@@ -567,13 +569,13 @@ def parse_volume(raw: Mapping[str, Any]) -> Volume:
         state=cast(VolumeState, raw["state"]),
         lease_epoch=int(raw["lease_epoch"]),
         dirty=bool(raw["dirty"]),
-        created_at=parse_rfc3339(str(raw["created_at"])),
-        updated_at=parse_rfc3339(str(raw["updated_at"])),
+        created_at=_parse_rfc3339(str(raw["created_at"])),
+        updated_at=_parse_rfc3339(str(raw["updated_at"])),
         name=_opt_str(raw, "name"),
         region=_opt_str(raw, "region"),
         credential_source=cast(CredentialSource, cred) if cred is not None else None,
         active_sandbox_id=_opt_str(raw, "active_sandbox_id"),
-        last_synced_at=parse_rfc3339(last_synced) if last_synced is not None else None,
+        last_synced_at=_parse_rfc3339(last_synced) if last_synced is not None else None,
         last_checkpoint=_opt_str(raw, "last_checkpoint"),
         metadata=dict(raw.get("metadata") or {}),
     )
@@ -584,7 +586,7 @@ def parse_volume_checkpoint(raw: Mapping[str, Any]) -> VolumeCheckpoint:
         id=str(raw["id"]),
         volume_id=str(raw["volume_id"]),
         name=str(raw["name"]),
-        created_at=parse_rfc3339(str(raw["created_at"])),
+        created_at=_parse_rfc3339(str(raw["created_at"])),
     )
 
 
@@ -594,11 +596,11 @@ def parse_volume_file_entry(raw: Mapping[str, Any]) -> VolumeFileEntry:
         path=str(raw["path"]),
         is_dir=bool(raw["is_dir"]),
         size=int(raw["size"]),
-        mod_time=parse_rfc3339(mod) if mod is not None else None,
+        mod_time=_parse_rfc3339(mod) if mod is not None else None,
     )
 
 
-def parse_latency_summary(raw: Mapping[str, Any]) -> LatencySummary:
+def _parse_latency_summary(raw: Mapping[str, Any]) -> LatencySummary:
     return LatencySummary(
         count=int(raw["count"]),
         mean=float(raw["mean"]),
@@ -608,7 +610,7 @@ def parse_latency_summary(raw: Mapping[str, Any]) -> LatencySummary:
     )
 
 
-def parse_capabilities(raw: Mapping[str, Any]) -> Capabilities:
+def _parse_capabilities(raw: Mapping[str, Any]) -> Capabilities:
     return Capabilities(
         streaming_exec=bool(raw["streaming_exec"]),
         exec_env=bool(raw["exec_env"]),
@@ -627,16 +629,16 @@ def parse_capabilities(raw: Mapping[str, Any]) -> Capabilities:
     )
 
 
-def parse_route_health(raw: Mapping[str, Any]) -> RouteHealth:
+def _parse_route_health(raw: Mapping[str, Any]) -> RouteHealth:
     until_raw = _opt_str(raw, "until")
     return RouteHealth(
         state=cast(BreakerState, raw["state"]),
-        until=parse_rfc3339(until_raw) if until_raw is not None else None,
+        until=_parse_rfc3339(until_raw) if until_raw is not None else None,
         reason=_opt_str(raw, "reason"),
     )
 
 
-def parse_telemetry_counters(raw: Mapping[str, Any]) -> TelemetryCounters:
+def _parse_telemetry_counters(raw: Mapping[str, Any]) -> TelemetryCounters:
     return TelemetryCounters(
         enqueued=int(raw["enqueued"]),
         written=int(raw["written"]),
@@ -646,7 +648,7 @@ def parse_telemetry_counters(raw: Mapping[str, Any]) -> TelemetryCounters:
     )
 
 
-def parse_provider_op_stats(raw: Mapping[str, Any]) -> ProviderOpStats:
+def _parse_provider_op_stats(raw: Mapping[str, Any]) -> ProviderOpStats:
     return ProviderOpStats(
         op=cast(OpType, raw["op"]),
         count=int(raw["count"]),
@@ -655,22 +657,22 @@ def parse_provider_op_stats(raw: Mapping[str, Any]) -> ProviderOpStats:
         provider_failures=int(raw["provider_failures"]),
         command_timeouts=int(raw["command_timeouts"]),
         success_rate=float(raw["success_rate"]),
-        latency_ms=parse_latency_summary(raw["latency_ms"]),
-        warm_latency_ms=parse_latency_summary(raw["warm_latency_ms"]),
+        latency_ms=_parse_latency_summary(raw["latency_ms"]),
+        warm_latency_ms=_parse_latency_summary(raw["warm_latency_ms"]),
         errors_by_class={str(k): int(v) for k, v in (raw.get("errors_by_class") or {}).items()},
     )
 
 
-def parse_provider_info(raw: Mapping[str, Any]) -> ProviderInfo:
+def _parse_provider_info(raw: Mapping[str, Any]) -> ProviderInfo:
     routing_raw = raw.get("routing")
     return ProviderInfo(
         name=str(raw["name"]),
         health=cast(ProviderHealth, raw["health"]),
-        capabilities=parse_capabilities(raw["capabilities"]),
+        capabilities=_parse_capabilities(raw["capabilities"]),
         regions=[str(r) for r in (raw.get("regions") or [])],
-        stats=[parse_provider_op_stats(s) for s in (raw.get("stats") or [])],
+        stats=[_parse_provider_op_stats(s) for s in (raw.get("stats") or [])],
         health_error=_opt_str(raw, "health_error"),
-        routing=parse_route_health(routing_raw) if isinstance(routing_raw, Mapping) else None,
+        routing=_parse_route_health(routing_raw) if isinstance(routing_raw, Mapping) else None,
         warnings=[str(w) for w in (raw.get("warnings") or [])],
     )
 
@@ -679,8 +681,8 @@ def parse_providers_response(raw: Mapping[str, Any]) -> ProvidersResponse:
     tel_raw = raw.get("telemetry")
     return ProvidersResponse(
         window_s=int(raw["window_s"]),
-        providers=[parse_provider_info(p) for p in (raw.get("providers") or [])],
-        telemetry=parse_telemetry_counters(tel_raw) if isinstance(tel_raw, Mapping) else None,
+        providers=[_parse_provider_info(p) for p in (raw.get("providers") or [])],
+        telemetry=_parse_telemetry_counters(tel_raw) if isinstance(tel_raw, Mapping) else None,
     )
 
 
@@ -698,8 +700,8 @@ def parse_stats_report(raw: Mapping[str, Any]) -> StatsReport:
             provider_failures=int(o["provider_failures"]),
             command_timeouts=int(o["command_timeouts"]),
             failure_rate=float(o["failure_rate"]),
-            latency_ms=parse_latency_summary(o["latency_ms"]),
-            provider_overhead_ms=parse_latency_summary(o["provider_overhead_ms"]),
+            latency_ms=_parse_latency_summary(o["latency_ms"]),
+            provider_overhead_ms=_parse_latency_summary(o["provider_overhead_ms"]),
             errors_by_class={str(k): int(v) for k, v in (o.get("errors_by_class") or {}).items()},
             router_overhead_mean_ms=float(o["router_overhead_mean_ms"]),
         )
@@ -731,7 +733,7 @@ def parse_stats_report(raw: Mapping[str, Any]) -> StatsReport:
             op=cast(ColdWarmOp, cw["op"]),
             cold=bool(cw["cold"]),
             count=int(cw["count"]),
-            latency_ms=parse_latency_summary(cw["latency_ms"]),
+            latency_ms=_parse_latency_summary(cw["latency_ms"]),
         )
         for cw in (raw.get("cold_warm") or [])
     ]
@@ -743,7 +745,7 @@ def parse_stats_report(raw: Mapping[str, Any]) -> StatsReport:
             decisions=int(s["decisions"]),
             successes=int(s["successes"]),
             failovers=int(s["failovers"]),
-            create_latency_ms=parse_latency_summary(s["create_latency_ms"]),
+            create_latency_ms=_parse_latency_summary(s["create_latency_ms"]),
             router_overhead_mean_ms=float(s["router_overhead_mean_ms"]),
             ended_sandboxes=int(s["ended_sandboxes"]),
             total_cost_usd=float(s["total_cost_usd"]),
@@ -757,8 +759,8 @@ def parse_stats_report(raw: Mapping[str, Any]) -> StatsReport:
         for s in (raw.get("strategies") or [])
     ]
     return StatsReport(
-        since=parse_rfc3339(str(raw["since"])),
-        until=parse_rfc3339(str(raw["until"])),
+        since=_parse_rfc3339(str(raw["since"])),
+        until=_parse_rfc3339(str(raw["until"])),
         group_by=[cast(GroupByDimension, g) for g in (raw.get("group_by") or [])],
         operations=ops,
         cost=costs,
@@ -800,7 +802,7 @@ def build_create_sandbox_body(
             )
         body["memory_mb"] = memory_mb
     if timeout is not None:
-        body["timeout_s"] = seconds_to_timeout_s(timeout, "timeout")
+        body["timeout_s"] = seconds_to_timeout_s(timeout)
     if env:
         body["env"] = dict(env)
     if metadata:
@@ -862,8 +864,8 @@ def build_exec_body(
 ) -> tuple[dict[str, Any], int]:
     if not isinstance(cmd, str) or not cmd.strip():
         raise InvalidArgumentError("cmd must be a non-empty string", code="invalid_argument")
-    validated_shell = validate_shell(shell)
-    command_ms = seconds_to_exec_timeout_ms(timeout, "timeout")
+    validated_shell = _validate_shell(shell)
+    command_ms = _seconds_to_exec_timeout_ms(timeout)
     body: dict[str, Any] = {
         "cmd": cmd,
         "shell": validated_shell,
@@ -922,7 +924,7 @@ def build_recover_sandbox_body(
 ) -> dict[str, Any]:
     body = _build_placement_body(providers=providers, region=region, strategy=strategy)
     if timeout is not None:
-        body["timeout_s"] = seconds_to_timeout_s(timeout, "timeout")
+        body["timeout_s"] = seconds_to_timeout_s(timeout)
     if restore_checkpoint is not None:
         body["restore_checkpoint"] = restore_checkpoint
     return body
