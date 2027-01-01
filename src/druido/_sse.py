@@ -19,7 +19,7 @@ class SSEParser:
     ``\\n``, ``\\r``, and ``\\r\\n`` line endings (including ``\\r\\n`` split
     across chunks), strips a leading UTF-8 BOM, ignores comments (such as
     ``: keepalive``), joins multi-line ``data`` fields with ``\\n``, and
-    discards any trailing unterminated event on EOF.
+    never dispatches an unterminated trailing event without a blank line.
     """
 
     __slots__ = (
@@ -41,25 +41,14 @@ class SSEParser:
         self._data_lines: list[str] = []
         self._has_data = False
 
-    def push(self, chunk: bytes | str) -> list[SSEEvent]:
-        """Feed a chunk of bytes (or decoded text) and return completed events."""
-        text = chunk if isinstance(chunk, str) else self._decoder.decode(chunk, final=False)
+    def push(self, chunk: bytes) -> list[SSEEvent]:
+        """Feed a chunk of bytes and return completed events."""
+        text = self._decoder.decode(chunk, final=False)
         if self._first and text:
             if text[0] == "\ufeff":
                 text = text[1:]
             self._first = False
         return self._consume(text)
-
-    def end(self) -> list[SSEEvent]:
-        """Signal end of stream. Unterminated trailing events are discarded."""
-        rest = self._decoder.decode(b"", final=True)
-        out = self._consume(rest) if rest else []
-        if self._buf:
-            # A final line without a terminator cannot complete an event on its
-            # own (that requires a blank line); process and clear state.
-            self._process_line(self._buf)
-            self._buf = ""
-        return out
 
     def _consume(self, text: str) -> list[SSEEvent]:
         out: list[SSEEvent] = []

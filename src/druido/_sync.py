@@ -240,7 +240,6 @@ class SandboxFiles:
             content=content,
             content_type="application/octet-stream",
             timeout=request_timeout,
-            retry=False,
         )
 
 
@@ -323,7 +322,7 @@ class Sandbox:
         streaming = any(cb is not None for cb in (on_stdout, on_stderr, on_migrated, on_retry))
 
         if streaming:
-            result = self._exec_streaming(
+            result, request_id = self._exec_streaming(
                 body=body,
                 timeout=timeout,
                 eff_req_timeout=eff_req_timeout,
@@ -337,14 +336,12 @@ class Sandbox:
                 read_timeout: float | None = None
             else:
                 read_timeout = (command_ms / 1000.0) + eff_req_timeout
-            raw = self._http.json(
+            raw, request_id = self._http.json_with_request_id(
                 "POST",
                 f"{_sandbox_path(self.id)}/exec",
                 json_body=body,
                 timeout=request_timeout,
                 read_timeout=read_timeout,
-                use_custom_read=True,
-                retry=False,
             )
             result = parse_exec_result(raw)
 
@@ -353,7 +350,7 @@ class Sandbox:
         if result.compute_generation is not None:
             self.compute_generation = result.compute_generation
         if check and result.exit_code != 0:
-            raise CommandExitError(result)
+            raise CommandExitError(result, request_id=request_id)
         return result
 
     def _exec_streaming(
@@ -366,7 +363,7 @@ class Sandbox:
         on_stderr: SyncOutputCallback | None,
         on_migrated: SyncMigratedCallback | None,
         on_retry: SyncRetryCallback | None,
-    ) -> ExecResult:
+    ) -> tuple[ExecResult, str | None]:
         if timeout == 0 or eff_req_timeout is None:
             read_timeout: float | None = None
         else:
@@ -393,7 +390,7 @@ class Sandbox:
                         _invoke_sync_cb(on_stdout, res.stdout)
                     if res.stderr:
                         _invoke_sync_cb(on_stderr, res.stderr)
-                    return res
+                    return res, request_id
 
                 parser = SSEParser()
                 stdout_parts: list[str] = []
@@ -441,13 +438,7 @@ class Sandbox:
                     for ev in parser.push(chunk):
                         res_ev = handle_event(ev.event, ev.data)
                         if res_ev is not None:
-                            return res_ev
-
-                for ev in parser.end():
-                    if ev.event in {"exit", "error"}:
-                        res_ev = handle_event(ev.event, ev.data)
-                        if res_ev is not None:
-                            return res_ev
+                            return res_ev, request_id
 
                 raise StreamError(
                     "stream ended before the command finished",
@@ -545,7 +536,7 @@ class Sandbox:
         request_timeout: float | None = None,
     ) -> SandboxInfo:
         """Reset the sandbox lifetime to ``timeout`` seconds from now."""
-        body = {"timeout_s": seconds_to_timeout_s(timeout, "timeout")}
+        body = {"timeout_s": seconds_to_timeout_s(timeout)}
         raw = self._http.json(
             "POST",
             f"{_sandbox_path(self.id)}/timeout",
@@ -567,7 +558,6 @@ class Sandbox:
                 "DELETE",
                 _sandbox_path(self.id),
                 timeout=request_timeout,
-                retry=False,
             )
             return True
         except SandboxNotFoundError:
@@ -670,7 +660,7 @@ class Sandboxes:
                 code="sandbox_not_found",
             )
         if timeout is not None:
-            requested_s = seconds_to_timeout_s(timeout, "timeout")
+            requested_s = seconds_to_timeout_s(timeout)
             remaining_s = (info.expires_at - datetime.now(timezone.utc)).total_seconds()
             if requested_s > remaining_s:
                 self.set_timeout(sandbox_id, requested_s, request_timeout=request_timeout)
@@ -732,7 +722,7 @@ class Sandboxes:
         request_timeout: float | None = None,
     ) -> SandboxInfo:
         """Reset a sandbox's remaining lifetime to ``timeout`` seconds from now."""
-        body = {"timeout_s": seconds_to_timeout_s(timeout, "timeout")}
+        body = {"timeout_s": seconds_to_timeout_s(timeout)}
         raw = self._http.json(
             "POST",
             f"{_sandbox_path(sandbox_id)}/timeout",
@@ -755,7 +745,6 @@ class Sandboxes:
                 "DELETE",
                 _sandbox_path(sandbox_id),
                 timeout=request_timeout,
-                retry=False,
             )
             return True
         except SandboxNotFoundError:
@@ -850,7 +839,6 @@ class Volumes:
                 _volume_path(volume_id),
                 params=params,
                 timeout=request_timeout,
-                retry=False,
             )
             return True
         except VolumeNotFoundError:
@@ -937,7 +925,6 @@ class Volumes:
             content=content,
             content_type="application/octet-stream",
             timeout=request_timeout,
-            retry=False,
         )
 
     def list_files(
@@ -975,7 +962,7 @@ class Providers:
         """List configured providers with health, breaker state, and rolling stats."""
         params: dict[str, int] | None = None
         if window is not None:
-            params = {"window_s": validate_window_s(window, "window")}
+            params = {"window_s": validate_window_s(window)}
         raw = self._http.json(
             "GET",
             "/v1/providers",
@@ -1037,7 +1024,7 @@ class Druido:
         http_client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._config = resolve_config(
+        config = resolve_config(
             api_key=api_key,
             base_url=base_url,
             request_timeout=request_timeout,
@@ -1048,7 +1035,7 @@ class Druido:
             default_workload_type=default_workload_type,
         )
         self._http = SyncHttpClient(
-            self._config,
+            config,
             http_client=http_client,
             transport=transport,
         )
