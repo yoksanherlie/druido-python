@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/druido-wordmark-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/druido-wordmark-light.png">
+  <img alt="druido" src="assets/brand/druido-wordmark-light.png" width="260">
+</picture>
+
 # druido
 
 Official Python SDK for **Druido** — one API for code-execution sandboxes routed across Docker, E2B, Daytona, and more.
